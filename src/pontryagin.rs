@@ -1,7 +1,7 @@
 //! Pontryagin's Maximum Principle: necessary conditions for optimality
 
-use nalgebra::{DMatrix, DVector};
 use crate::state_space::StateSpace;
+use nalgebra::{DMatrix, DVector};
 
 /// Pontryagin's Maximum Principle solver.
 ///
@@ -67,7 +67,8 @@ impl Pontryagin {
         s_matrices.reverse();
 
         // Compute optimal control: u*(t) = -R^{-1} B^T S(t) x(t)
-        let k_matrices: Vec<DMatrix<f64>> = s_matrices.iter()
+        let k_matrices: Vec<DMatrix<f64>> = s_matrices
+            .iter()
             .map(|s_mat| &r_inv * &sys.b.transpose() * s_mat)
             .collect();
 
@@ -220,11 +221,7 @@ impl Pontryagin {
             // Determine control direction using switching function
             // For LQR-like approximation of time-optimal control
             let switching = sys.b.transpose() * &error;
-            let u = if switching[0] > 0.0 {
-                u_max
-            } else {
-                -u_max
-            };
+            let u = if switching[0] > 0.0 { u_max } else { -u_max };
 
             let u_vec = DVector::from_element(sys.num_inputs(), u);
             controls.push(u_vec.clone());
@@ -280,8 +277,8 @@ impl OptimalTrajectory {
         for i in 0..self.states.len().min(self.controls.len()) {
             let x = &self.states[i];
             let u = &self.controls[i];
-            let stage_cost = 0.5 * (x.transpose() * q * x)[(0, 0)]
-                + 0.5 * (u.transpose() * r * u)[(0, 0)];
+            let stage_cost =
+                0.5 * (x.transpose() * q * x)[(0, 0)] + 0.5 * (u.transpose() * r * u)[(0, 0)];
             cost += stage_cost * dt;
         }
         cost
@@ -317,9 +314,9 @@ pub struct MinimumTimeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use approx::assert_relative_eq;
     use nalgebra::dmatrix;
     use nalgebra::dvector;
-    use approx::assert_relative_eq;
 
     fn double_integrator() -> StateSpace {
         let a = dmatrix![0.0, 1.0; 0.0, 0.0];

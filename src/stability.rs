@@ -1,8 +1,8 @@
 //! Stability analysis: Lyapunov, asymptotic, exponential stability
 
-use nalgebra::DMatrix;
-use crate::state_space::StateSpace;
 use crate::controllability::solve_lyapunov;
+use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// Stability analysis for LTI systems.
 pub struct Stability;
@@ -173,8 +173,8 @@ pub struct SystemStability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     #[test]
     fn test_hurwitz_stable() {

@@ -1,8 +1,8 @@
 //! Pole placement: assign eigenvalues for desired response characteristics
 
-use nalgebra::DMatrix;
-use crate::state_space::StateSpace;
 use crate::controllability::Controllability;
+use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// Pole placement for state feedback design.
 ///
@@ -67,7 +67,8 @@ impl PolePlacement {
         let open_loop_coeffs = Self::characteristic_polynomial_coefficients(&open_loop_poles);
 
         // α = a_desired - a_open_loop (only first n coefficients, excluding leading 1)
-        let alpha: Vec<f64> = desired_coeffs.iter()
+        let alpha: Vec<f64> = desired_coeffs
+            .iter()
             .zip(open_loop_coeffs.iter())
             .take(n)
             .map(|(&d, &o)| d - o)
@@ -200,12 +201,7 @@ impl PolePlacement {
             }
             d
         };
-        let sys_siso = StateSpace::new(
-            sys.a.clone(),
-            b_col,
-            sys.c.clone(),
-            d_siso,
-        )?;
+        let sys_siso = StateSpace::new(sys.a.clone(), b_col, sys.c.clone(), d_siso)?;
 
         let k_siso = match Self::ackermann(&sys_siso, desired_poles) {
             Ok(k) => k,
@@ -227,8 +223,8 @@ impl PolePlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     fn controllable_siso() -> StateSpace {
         let a = dmatrix![0.0, 1.0; -2.0, -3.0];

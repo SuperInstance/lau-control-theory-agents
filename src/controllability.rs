@@ -1,7 +1,7 @@
 //! Controllability analysis: can we reach any state from any initial state?
 
-use nalgebra::DMatrix;
 use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// Controllability analysis for LTI systems.
 pub struct Controllability;
@@ -32,7 +32,8 @@ impl Controllability {
     pub fn rank(m: &DMatrix<f64>) -> usize {
         let svd = m.clone().svd(true, true);
         let singular_values = svd.singular_values;
-        let threshold = m.nrows().max(m.ncols()) as f64 * singular_values.max() * f64::EPSILON * 100.0;
+        let threshold =
+            m.nrows().max(m.ncols()) as f64 * singular_values.max() * f64::EPSILON * 100.0;
         singular_values.iter().filter(|&&s| s > threshold).count()
     }
 
@@ -54,7 +55,10 @@ impl Controllability {
         let mut ab = sys.b.clone();
         for i in 0..n {
             mat = DMatrix::from_columns(
-                mat.column_iter().chain(ab.column_iter()).collect::<Vec<_>>().as_slice()
+                mat.column_iter()
+                    .chain(ab.column_iter())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
             );
             if Self::rank(&mat) == n {
                 return i + 1;
@@ -99,8 +103,8 @@ pub fn solve_lyapunov(a: &DMatrix<f64>, q: &DMatrix<f64>) -> Option<DMatrix<f64>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     fn double_integrator() -> StateSpace {
         let a = dmatrix![0.0, 1.0; 0.0, 0.0];
@@ -114,8 +118,8 @@ mod tests {
         // Second state is not controllable
         let _a = dmatrix![0.0, 1.0; 0.0, -1.0];
         let _b = dmatrix![1.0; 0.0]; // Only affects first state, but A coupling makes it tricky
-        // Actually: B = [1; 0], A*B = [0; 0] => C = [[1, 0], [0, 0]] rank 1
-        // Let's make a truly uncontrollable one
+                                     // Actually: B = [1; 0], A*B = [0; 0] => C = [[1, 0], [0, 0]] rank 1
+                                     // Let's make a truly uncontrollable one
         let a = dmatrix![0.0, 0.0; 0.0, -1.0];
         let b = dmatrix![1.0; 0.0];
         let c = dmatrix![1.0, 0.0];

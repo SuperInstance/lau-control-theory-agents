@@ -27,7 +27,10 @@ impl TransferFunction {
         if denominator.iter().all(|&c| c == 0.0) {
             return Err("Denominator cannot be all zeros".into());
         }
-        Ok(Self { numerator, denominator })
+        Ok(Self {
+            numerator,
+            denominator,
+        })
     }
 
     /// Create a gain transfer function: H(s) = K
@@ -209,7 +212,16 @@ impl TransferFunction {
 
     /// Get the system order (degree of denominator).
     pub fn order(&self) -> usize {
-        let trimmed: Vec<f64> = self.denominator.iter().rev().skip_while(|&&c| c == 0.0).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let trimmed: Vec<f64> = self
+            .denominator
+            .iter()
+            .rev()
+            .skip_while(|&&c| c == 0.0)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         trimmed.len().saturating_sub(1)
     }
 
@@ -222,7 +234,10 @@ impl TransferFunction {
     pub fn series(&self, other: &TransferFunction) -> TransferFunction {
         let num = Self::convolve(&self.numerator, &other.numerator);
         let den = Self::convolve(&self.denominator, &other.denominator);
-        TransferFunction { numerator: num, denominator: den }
+        TransferFunction {
+            numerator: num,
+            denominator: den,
+        }
     }
 
     /// Parallel connection: H(s) = H1(s) + H2(s)
@@ -231,13 +246,18 @@ impl TransferFunction {
         let num2 = Self::convolve(&other.numerator, &self.denominator);
         let den = Self::convolve(&self.denominator, &other.denominator);
         let num: Vec<f64> = num1.iter().zip(num2.iter()).map(|(a, b)| a + b).collect();
-        TransferFunction { numerator: num, denominator: den }
+        TransferFunction {
+            numerator: num,
+            denominator: den,
+        }
     }
 
     /// Feedback connection: H_cl(s) = H(s) / (1 + H(s))
     pub fn unity_feedback(&self) -> TransferFunction {
         // Closed-loop: num / (den + num)
-        let den_closed: Vec<f64> = self.denominator.iter()
+        let den_closed: Vec<f64> = self
+            .denominator
+            .iter()
             .zip(self.numerator.iter())
             .map(|(d, n)| d + n)
             .collect();
@@ -283,7 +303,8 @@ impl TransferFunction {
                 DMatrix::zeros(1, 1),
                 DMatrix::from_element(1, 1, k),
                 DMatrix::zeros(1, 1),
-            ).unwrap();
+            )
+            .unwrap();
         }
 
         let leading = self.denominator[n];
@@ -303,7 +324,9 @@ impl TransferFunction {
         let mut c = DMatrix::zeros(1, n);
         for i in 0..n {
             c[(0, i)] = num_padded.get(i).copied().unwrap_or(0.0)
-                - self.denominator.get(i).copied().unwrap_or(0.0) * num_padded.get(n).copied().unwrap_or(0.0) / leading;
+                - self.denominator.get(i).copied().unwrap_or(0.0)
+                    * num_padded.get(n).copied().unwrap_or(0.0)
+                    / leading;
         }
         let d_val = num_padded.get(n).copied().unwrap_or(0.0) / leading;
         let d = DMatrix::from_element(1, 1, d_val);
@@ -347,17 +370,29 @@ impl fmt::Display for TransferFunction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "H(s) = [")?;
         for (i, &c) in self.numerator.iter().enumerate() {
-            if i > 0 { write!(f, " + ")?; }
-            if i == 0 { write!(f, "{:.4}", c)?; }
-            else if i == 1 { write!(f, "{:.4}s", c)?; }
-            else { write!(f, "{:.4}s^{}", c, i)?; }
+            if i > 0 {
+                write!(f, " + ")?;
+            }
+            if i == 0 {
+                write!(f, "{:.4}", c)?;
+            } else if i == 1 {
+                write!(f, "{:.4}s", c)?;
+            } else {
+                write!(f, "{:.4}s^{}", c, i)?;
+            }
         }
         write!(f, "] / [")?;
         for (i, &c) in self.denominator.iter().enumerate() {
-            if i > 0 { write!(f, " + ")?; }
-            if i == 0 { write!(f, "{:.4}", c)?; }
-            else if i == 1 { write!(f, "{:.4}s", c)?; }
-            else { write!(f, "{:.4}s^{}", c, i)?; }
+            if i > 0 {
+                write!(f, " + ")?;
+            }
+            if i == 0 {
+                write!(f, "{:.4}", c)?;
+            } else if i == 1 {
+                write!(f, "{:.4}s", c)?;
+            } else {
+                write!(f, "{:.4}s^{}", c, i)?;
+            }
         }
         write!(f, "]")
     }

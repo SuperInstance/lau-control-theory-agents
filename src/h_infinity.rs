@@ -1,7 +1,7 @@
 //! H∞ control: robust control minimizing worst-case disturbance amplification
 
-use nalgebra::DMatrix;
 use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// H∞ robust controller design.
 ///
@@ -76,10 +76,7 @@ impl HInfinity {
 
     /// Design an H∞ controller using the gamma-iteration approach.
     /// Returns the controller matrices if a solution exists.
-    pub fn design(
-        sys: &StateSpace,
-        gamma: f64,
-    ) -> Result<HInfResult, String> {
+    pub fn design(sys: &StateSpace, gamma: f64) -> Result<HInfResult, String> {
         let n = sys.num_states();
         let m = sys.num_inputs();
 

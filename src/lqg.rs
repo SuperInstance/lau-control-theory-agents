@@ -1,8 +1,8 @@
 //! Linear Quadratic Gaussian (LQG): optimal control + Kalman filtering
 
-use nalgebra::DMatrix;
-use crate::state_space::StateSpace;
 use crate::lqr::Lqr;
+use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// LQG controller combining LQR with a Kalman filter.
 ///
@@ -89,11 +89,7 @@ impl Lqg {
         let s = dual_lqr.p;
         let l = &s * &sys.c.transpose() * &w_inv;
 
-        Ok(KalmanResult {
-            l,
-            s,
-            w_inv,
-        })
+        Ok(KalmanResult { l, s, w_inv })
     }
 
     /// Simulate the LQG-controlled system.

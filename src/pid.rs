@@ -1,7 +1,7 @@
 //! PID Controller: proportional-integral-derivative control
 
-use serde::{Deserialize, Serialize};
 use crate::transfer_function::TransferFunction;
+use serde::{Deserialize, Serialize};
 
 /// PID Controller: u(t) = Kp * e(t) + Ki * ∫e(τ)dτ + Kd * de/dt
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,22 +228,13 @@ impl PidController {
             TransferFunction::gain(self.kp)
         } else if self.kd == 0.0 {
             // PI: (Kp*s + Ki) / s
-            TransferFunction::new(
-                vec![self.ki, self.kp],
-                vec![0.0, 1.0],
-            ).unwrap()
+            TransferFunction::new(vec![self.ki, self.kp], vec![0.0, 1.0]).unwrap()
         } else if self.ki == 0.0 {
             // PD: (Kd*s + Kp) / 1 ... but really Kd*s + Kp
-            TransferFunction::new(
-                vec![self.kp, self.kd],
-                vec![1.0],
-            ).unwrap()
+            TransferFunction::new(vec![self.kp, self.kd], vec![1.0]).unwrap()
         } else {
             // Full PID: (Kd*s² + Kp*s + Ki) / s
-            TransferFunction::new(
-                vec![self.ki, self.kp, self.kd],
-                vec![0.0, 1.0],
-            ).unwrap()
+            TransferFunction::new(vec![self.ki, self.kp, self.kd], vec![0.0, 1.0]).unwrap()
         }
     }
 }
@@ -285,7 +276,9 @@ impl PidSimulationResult {
         } else {
             1.0
         };
-        self.times.iter().zip(self.errors.iter())
+        self.times
+            .iter()
+            .zip(self.errors.iter())
             .map(|(t, e)| t * e.abs() * dt)
             .sum()
     }
@@ -295,7 +288,11 @@ impl PidSimulationResult {
         if setpoint == 0.0 {
             return 0.0;
         }
-        let max_output = self.outputs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let max_output = self
+            .outputs
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
         if max_output > setpoint {
             ((max_output - setpoint) / setpoint) * 100.0
         } else {
@@ -464,8 +461,7 @@ mod tests {
 
     #[test]
     fn test_setpoint_weighting() {
-        let mut pid = PidController::new(1.0, 0.0, 0.0)
-            .with_setpoint_weighting(0.5, 0.0);
+        let mut pid = PidController::new(1.0, 0.0, 0.0).with_setpoint_weighting(0.5, 0.0);
         let output = pid.update(10.0, 0.0, 0.01);
         // With wp=0.5: p_term = 1.0 * (0.5*10 - 0) = 5.0
         assert_relative_eq!(output, 5.0);

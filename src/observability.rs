@@ -1,8 +1,8 @@
 //! Observability analysis: can we determine the state from outputs?
 
-use nalgebra::DMatrix;
-use crate::state_space::StateSpace;
 use crate::controllability::Controllability;
+use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// Observability analysis for LTI systems.
 pub struct Observability;
@@ -47,7 +47,8 @@ impl Observability {
             sys.c.clone().transpose(),
             sys.b.clone().transpose(),
             sys.d.clone().transpose(),
-        ).unwrap();
+        )
+        .unwrap();
         Controllability::is_controllable(&dual)
     }
 
@@ -60,7 +61,10 @@ impl Observability {
         for i in 0..n {
             let new_rows = DMatrix::from_rows(cak.row_iter().collect::<Vec<_>>().as_slice());
             mat = DMatrix::from_rows(
-                mat.row_iter().chain(new_rows.row_iter()).collect::<Vec<_>>().as_slice()
+                mat.row_iter()
+                    .chain(new_rows.row_iter())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
             );
             if Controllability::rank(&mat) == n {
                 return i + 1;
@@ -82,10 +86,11 @@ impl Observability {
             let eye = DMatrix::identity(n, n);
             let a_minus_lambda = &sys.a - &eye.scale(lambda_r);
             let combined = DMatrix::from_rows(
-                a_minus_lambda.row_iter()
+                a_minus_lambda
+                    .row_iter()
                     .chain(sys.c.row_iter())
                     .collect::<Vec<_>>()
-                    .as_slice()
+                    .as_slice(),
             );
             if Controllability::rank(&combined) < n {
                 unobs.push(lambda);
@@ -98,8 +103,8 @@ impl Observability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     fn observable_system() -> StateSpace {
         let a = dmatrix![0.0, 1.0; -2.0, -3.0];

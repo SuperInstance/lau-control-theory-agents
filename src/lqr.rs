@@ -1,7 +1,7 @@
 //! Linear Quadratic Regulator (LQR): optimal control via Riccati equation
 
-use nalgebra::DMatrix;
 use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// LQR controller design.
 ///
@@ -38,12 +38,7 @@ impl Lqr {
         let k = &r_inv * &sys.b.transpose() * &p;
         let a_cl = &sys.a - &sys.b * &k;
 
-        Ok(LqrResult {
-            k,
-            p,
-            a_cl,
-            r_inv,
-        })
+        Ok(LqrResult { k, p, a_cl, r_inv })
     }
 
     /// Solve CARE using Smith's method (iterative doubling).
@@ -148,8 +143,8 @@ pub struct LqrResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     fn double_integrator() -> StateSpace {
         StateSpace::new(
@@ -157,7 +152,8 @@ mod tests {
             dmatrix![0.0; 1.0],
             dmatrix![1.0, 0.0],
             dmatrix![0.0],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     #[test]
@@ -175,7 +171,11 @@ mod tests {
         let eigs = result.a_cl.complex_eigenvalues();
         for e in &eigs {
             assert!(e.re.is_finite(), "Eigenvalue should be finite: {}", e);
-            assert!(e.re < 0.0, "Eigenvalue {} should have negative real part", e);
+            assert!(
+                e.re < 0.0,
+                "Eigenvalue {} should have negative real part",
+                e
+            );
         }
     }
 
@@ -232,9 +232,8 @@ mod tests {
 
     #[test]
     fn test_lqr_1d_system() {
-        let sys = StateSpace::new(
-            dmatrix![-1.0], dmatrix![1.0], dmatrix![1.0], dmatrix![0.0],
-        ).unwrap();
+        let sys =
+            StateSpace::new(dmatrix![-1.0], dmatrix![1.0], dmatrix![1.0], dmatrix![0.0]).unwrap();
         let result = Lqr::solve(&sys, &dmatrix![1.0], &dmatrix![1.0]).unwrap();
         assert_eq!(result.k.nrows(), 1);
         assert_eq!(result.k.ncols(), 1);
@@ -247,7 +246,8 @@ mod tests {
             dmatrix![1.0; 1.0],
             dmatrix![1.0, 0.0],
             dmatrix![0.0],
-        ).unwrap();
+        )
+        .unwrap();
         let result = Lqr::solve(&sys, &DMatrix::identity(2, 2), &dmatrix![1.0]).unwrap();
         let eigs = result.a_cl.complex_eigenvalues();
         for e in &eigs {

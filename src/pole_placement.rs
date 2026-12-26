@@ -1,8 +1,8 @@
 //! Pole placement: assign eigenvalues for desired response characteristics
 
-use nalgebra::DMatrix;
-use crate::state_space::StateSpace;
 use crate::controllability::Controllability;
+use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// Pole placement for state feedback design.
 ///
@@ -22,30 +22,22 @@ impl PolePlacement {
     ) -> Result<DMatrix<f64>, String> {
         let n = sys.num_states();
         let m = sys.num_inputs();
-
         if m != 1 {
             return Err("Ackermann formula requires SISO (m=1)".into());
         }
         if desired_poles.len() != n {
             return Err(format!("Need {} poles, got {}", n, desired_poles.len()));
         }
-
-        // Build controllability matrix
+        let coeffs = Self::characteristic_polynomial_coefficients(desired_poles)?;
+        if !Controllability::is_controllable(sys) {
+            return Err("System not controllable".into());
+        }
         let cm = Controllability::controllability_matrix(sys);
-        let cm_inv = cm.clone().try_inverse().ok_or("System not controllable")?;
-
-        // Compute α(A) = desired characteristic polynomial evaluated at A
-        // If α(s) = s^n + a_{n-1} s^{n-1} + ... + a_0
-        // Then α(A) = A^n + a_{n-1} A^{n-1} + ... + a_0 I
-        let coeffs = Self::characteristic_polynomial_coefficients(desired_poles);
+        let cm_inv = cm.try_inverse().ok_or("System not controllable")?;
         let alpha_a = Self::evaluate_polynomial_at_matrix(&sys.a, &coeffs);
-
-        // K = [0, ..., 0, 1] * C^{-1} * α(A)
         let mut e_n = DMatrix::zeros(1, n);
         e_n[(0, n - 1)] = 1.0;
-
-        let k = e_n * cm_inv * alpha_a;
-        Ok(k)
+        Ok(e_n * cm_inv * alpha_a)
     }
 
     /// Place poles using Bass-Gura formula (SISO).
@@ -54,60 +46,55 @@ impl PolePlacement {
         desired_poles: &[num_complex::Complex64],
     ) -> Result<DMatrix<f64>, String> {
         let n = sys.num_states();
-
+        if sys.num_inputs() != 1 {
+            return Err("Bass-Gura requires a single input".into());
+        }
         if desired_poles.len() != n {
             return Err(format!("Need {} poles, got {}", n, desired_poles.len()));
         }
-
-        // Coefficients of desired characteristic polynomial
-        let desired_coeffs = Self::characteristic_polynomial_coefficients(desired_poles);
-
-        // Coefficients of open-loop characteristic polynomial
-        let open_loop_poles: Vec<_> = sys.a.complex_eigenvalues().iter().cloned().collect();
-        let open_loop_coeffs = Self::characteristic_polynomial_coefficients(&open_loop_poles);
-
-        // α = a_desired - a_open_loop (only first n coefficients, excluding leading 1)
-        let alpha: Vec<f64> = desired_coeffs.iter()
-            .zip(open_loop_coeffs.iter())
-            .take(n)
-            .map(|(&d, &o)| d - o)
-            .collect();
-
-        // Build controllability matrix
-        let cm = Controllability::controllability_matrix(sys);
-
-        // Build the Toeplitz matrix T (using first n coefficients)
-        let open_loop_coeffs_n: Vec<f64> = open_loop_coeffs.iter().take(n).copied().collect();
-        let t = Self::toeplitz_from_coeffs(&open_loop_coeffs_n, n);
-
-        // K = (α^T * T^{-1} * C^{-1})^T
-        let alpha_vec = nalgebra::DVector::from_vec(alpha);
-        let t_inv = t.try_inverse().ok_or("Toeplitz matrix not invertible")?;
-        let cm_inv = cm.try_inverse().ok_or("Not controllable")?;
-
-        let k_row = alpha_vec.transpose() * t_inv * cm_inv;
-        Ok(DMatrix::from_row_slice(1, n, k_row.as_slice()))
+        let desired = Self::characteristic_polynomial_coefficients(desired_poles)?;
+        if !Controllability::is_controllable(sys) {
+            return Err("Not controllable".into());
+        }
+        // Faddeev-LeVerrier: det(sI - A) = sⁿ + open[1] sⁿ⁻¹ + … + open[n].
+        let identity = DMatrix::<f64>::identity(n, n);
+        let mut open = vec![1.0];
+        let mut aux = identity.clone();
+        for k in 1..=n {
+            let product = &sys.a * &aux;
+            open.push(-product.trace() / k as f64);
+            aux = product + &identity * open[k];
+        }
+        // K = (desired - open) (C W)⁻¹, W upper triangular Toeplitz.
+        let w = DMatrix::from_fn(n, n, |i, j| if j >= i { open[j - i] } else { 0.0 });
+        let delta = DMatrix::from_fn(1, n, |_, j| desired[n - 1 - j] - open[j + 1]);
+        let t = Controllability::controllability_matrix(sys) * w;
+        let inv = t.try_inverse().ok_or("Not controllable")?;
+        Ok(delta * inv)
     }
 
-    /// Compute characteristic polynomial coefficients from poles.
-    /// Returns [a_0, a_1, ..., a_{n-1}, 1] such that
-    /// α(s) = s^n + a_{n-1} s^{n-1} + ... + a_1 s + a_0
-    fn characteristic_polynomial_coefficients(poles: &[num_complex::Complex64]) -> Vec<f64> {
-        // Start with polynomial "1" (constant)
-        let mut poly = vec![1.0];
-
+    /// Ascending coefficients of Π (s − pole). The poles must be finite and
+    /// complex ones must come in conjugate pairs.
+    fn characteristic_polynomial_coefficients(
+        poles: &[num_complex::Complex64],
+    ) -> Result<Vec<f64>, String> {
+        let zero = num_complex::Complex64::new(0.0, 0.0);
+        let mut poly = vec![num_complex::Complex64::new(1.0, 0.0)];
         for &pole in poles {
-            // Multiply current poly by (s - pole)
-            let mut new_poly = vec![0.0; poly.len() + 1];
+            let mut new_poly = vec![zero; poly.len() + 1];
             for j in 0..poly.len() {
-                new_poly[j] -= pole.re * poly[j];
+                new_poly[j] -= pole * poly[j];
                 new_poly[j + 1] += poly[j];
             }
             poly = new_poly;
         }
-
-        // Return coefficients [a_0, a_1, ..., a_{n-1}, 1]
-        poly
+        if poly
+            .iter()
+            .any(|c| !c.re.is_finite() || !(c.im.abs() <= 1e-8 * c.norm().max(1.0)))
+        {
+            return Err("Poles must be finite and closed under conjugation".into());
+        }
+        Ok(poly.iter().map(|c| c.re).collect())
     }
 
     /// Evaluate polynomial at matrix A.
@@ -126,16 +113,16 @@ impl PolePlacement {
     }
 
     /// Build Toeplitz matrix from polynomial coefficients.
-    fn toeplitz_from_coeffs(coeffs: &[f64], n: usize) -> DMatrix<f64> {
-        let mut t = DMatrix::zeros(n, n);
-        for i in 0..n {
-            for j in 0..=i {
-                if i - j < coeffs.len() {
-                    t[(i, j)] = coeffs[n - 1 - (i - j)];
-                }
-            }
-        }
-        t
+    fn greedy_match(
+        actual: &[num_complex::Complex64],
+        desired: &[num_complex::Complex64],
+        tolerance: f64,
+    ) -> bool {
+        let mut left = actual.to_vec();
+        desired.iter().all(|d| {
+            let found = left.iter().position(|a| (a - d).norm() <= tolerance);
+            found.map(|i| left.swap_remove(i)).is_some()
+        })
     }
 
     /// Verify that the closed-loop system has the desired poles.
@@ -145,90 +132,49 @@ impl PolePlacement {
         desired_poles: &[num_complex::Complex64],
         tolerance: f64,
     ) -> bool {
-        let a_cl = &sys.a - &sys.b * k;
-        let actual_poles = a_cl.complex_eigenvalues();
-
-        if actual_poles.len() != desired_poles.len() {
+        let Ok(closed) = sys.closed_loop(k) else {
             return false;
-        }
-
-        // Sort both by real part for comparison
-        let mut actual: Vec<_> = actual_poles.iter().collect();
-        let mut desired: Vec<_> = desired_poles.iter().collect();
-        actual.sort_by(|a, b| a.re.partial_cmp(&b.re).unwrap());
-        desired.sort_by(|a, b| a.re.partial_cmp(&b.re).unwrap());
-
-        for (a, d) in actual.iter().zip(desired.iter()) {
-            if (a.re - d.re).abs() > tolerance || (a.im - d.im).abs() > tolerance {
-                return false;
-            }
-        }
-        true
+        };
+        let actual = closed.eigenvalues();
+        actual.len() == desired_poles.len() && Self::greedy_match(&actual, desired_poles, tolerance)
     }
 
-    /// Place poles for a MIMO system using a simple approach.
-    /// Decomposes into SISO-like channels or uses sequential placement.
+    /// For several inputs, places the poles through one fixed combination of
+    /// them. Fails when no tried combination can reach every state.
     pub fn place_poles_mimo(
         sys: &StateSpace,
         desired_poles: &[num_complex::Complex64],
     ) -> Result<DMatrix<f64>, String> {
         let n = sys.num_states();
         let m = sys.num_inputs();
-
         if desired_poles.len() != n {
             return Err(format!("Need {} poles, got {}", n, desired_poles.len()));
         }
-
-        if m == 1 {
-            return Self::ackermann(sys, desired_poles);
+        if !sys.is_consistent() || m == 0 {
+            return Err("system matrices do not fit together".into());
         }
-
-        // For MIMO, use a projection approach: pick first column of B
-        // and place poles as if SISO
-        // More sophisticated methods (e.g., Kautsky-Nichols-Van Dooren) would be needed
-        // for optimal robustness
-        let b_siso = sys.b.column(0).into_owned();
-        let b_col = DMatrix::from_columns(&[b_siso]);
-        let d_col = sys.d.column(0).into_owned();
-        let p = sys.d.nrows();
-        let d_siso = if p == 1 {
-            DMatrix::from_element(1, 1, d_col[0])
-        } else {
-            let mut d = DMatrix::zeros(p, 1);
-            for i in 0..p {
-                d[(i, 0)] = d_col[i];
+        let units = (0..m).map(|j| DMatrix::from_fn(m, 1, |i, _| f64::from(u8::from(i == j))));
+        let mixed = DMatrix::from_fn(m, 1, |i, _| 1.0 / (i + 1) as f64);
+        for v in units.chain([mixed]) {
+            let single = StateSpace {
+                a: sys.a.clone(),
+                b: &sys.b * &v,
+                c: sys.c.clone(),
+                d: &sys.d * &v,
+            };
+            if Controllability::is_controllable(&single) {
+                return Ok(v * Self::ackermann(&single, desired_poles)?);
             }
-            d
-        };
-        let sys_siso = StateSpace::new(
-            sys.a.clone(),
-            b_col,
-            sys.c.clone(),
-            d_siso,
-        )?;
-
-        let k_siso = match Self::ackermann(&sys_siso, desired_poles) {
-            Ok(k) => k,
-            Err(_) => {
-                let q = DMatrix::identity(n, n);
-                let r = DMatrix::identity(m, m);
-                let lqr = crate::lqr::Lqr::solve(sys, &q, &r)?;
-                return Ok(lqr.k);
-            }
-        };
-
-        // Expand to MIMO gain (first input only)
-        let mut k = DMatrix::zeros(m, n);
-        k.row_mut(0).copy_from(&k_siso.row(0));
-        Ok(k)
+        }
+        Err("not supported: no single input combination controls the system".into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     fn controllable_siso() -> StateSpace {
         let a = dmatrix![0.0, 1.0; -2.0, -3.0];
@@ -287,7 +233,7 @@ mod tests {
             num_complex::Complex64::new(-1.0, 0.0),
             num_complex::Complex64::new(-2.0, 0.0),
         ];
-        let coeffs = PolePlacement::characteristic_polynomial_coefficients(&poles);
+        let coeffs = PolePlacement::characteristic_polynomial_coefficients(&poles).unwrap();
         // (s+1)(s+2) = s² + 3s + 2 → [2, 3, 1]
         assert_relative_eq!(coeffs[0], 2.0, epsilon = 1e-10);
         assert_relative_eq!(coeffs[1], 3.0, epsilon = 1e-10);

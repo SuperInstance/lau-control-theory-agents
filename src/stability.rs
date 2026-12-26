@@ -1,8 +1,8 @@
 //! Stability analysis: Lyapunov, asymptotic, exponential stability
 
-use nalgebra::DMatrix;
+use crate::controllability::{solve_lyapunov, Controllability};
 use crate::state_space::StateSpace;
-use crate::controllability::solve_lyapunov;
+use nalgebra::DMatrix;
 
 /// Stability analysis for LTI systems.
 pub struct Stability;
@@ -10,37 +10,29 @@ pub struct Stability;
 impl Stability {
     /// Check if a matrix A has all eigenvalues with negative real parts (Hurwitz).
     pub fn is_hurwitz(a: &DMatrix<f64>) -> bool {
-        let eigs = a.complex_eigenvalues();
+        let eigs = crate::state_space::eigenvalues(a);
         eigs.iter().all(|e| e.re < 0.0)
     }
 
-    /// Check Lyapunov stability: all eigenvalues have non-positive real parts,
-    /// and any on the imaginary axis have equal algebraic and geometric multiplicity.
+    /// No eigenvalue in the right half plane, and each one on the imaginary axis
+    /// has as many independent eigenvectors as its multiplicity.
     pub fn is_lyapunov_stable(a: &DMatrix<f64>) -> bool {
-        let eigs = a.complex_eigenvalues();
-        let all_nonpositive = eigs.iter().all(|e| e.re <= 1e-10);
-        if !all_nonpositive {
+        let eigs = crate::state_space::eigenvalues(a);
+        let n = a.nrows();
+        // Numerical tolerance: a repeated eigenvalue is only found to about
+        // half of the machine precision.
+        let tol = 1e-7 * a.norm().max(1.0);
+        if !eigs.iter().all(|e| e.re <= tol) {
             return false;
         }
-
-        // Check that eigenvalues on the imaginary axis have geometric mult == algebraic mult
-        let margin = 1e-8;
-        let imaginary_eigs: Vec<_> = eigs.iter().filter(|e| e.re.abs() < margin).collect();
-        if imaginary_eigs.is_empty() {
-            return true;
-        }
-
-        // Simple check: no repeated eigenvalues on imaginary axis
-        let _n = eigs.len();
-        for i in 0..imaginary_eigs.len() {
-            for j in (i + 1)..imaginary_eigs.len() {
-                let diff = (imaginary_eigs[i] - imaginary_eigs[j]).norm();
-                if diff < margin {
-                    return false;
-                }
-            }
-        }
-        true
+        eigs.iter().filter(|e| e.re.abs() <= tol).all(|&lambda| {
+            let multiplicity = eigs.iter().filter(|&&e| (e - lambda).norm() <= tol).count();
+            let shifted = DMatrix::from_fn(n, n, |i, j| {
+                let shift = if i == j { lambda } else { 0.0.into() };
+                num_complex::Complex64::from(a[(i, j)]) - shift
+            });
+            complex_rank(&shifted, 1e-7) + multiplicity <= n
+        })
     }
 
     /// Check asymptotic stability: all eigenvalues have strictly negative real parts.
@@ -51,13 +43,12 @@ impl Stability {
     /// Check exponential stability: all eigenvalues have real parts < -α for some α > 0.
     /// Returns Some(α) if exponentially stable, None otherwise.
     pub fn exponential_stability_margin(a: &DMatrix<f64>) -> Option<f64> {
-        let eigs = a.complex_eigenvalues();
-        let max_real = eigs.iter().map(|e| e.re).fold(f64::NEG_INFINITY, f64::max);
-        if max_real < 0.0 {
-            Some(-max_real)
-        } else {
-            None
+        if !Self::is_hurwitz(a) {
+            return None;
         }
+        let eigs = crate::state_space::eigenvalues(a);
+        let max_real = eigs.iter().map(|e| e.re).fold(f64::NEG_INFINITY, f64::max);
+        Some(-max_real)
     }
 
     /// Check exponential stability.
@@ -102,6 +93,9 @@ impl Stability {
 
     /// Check if a symmetric matrix is positive definite using Cholesky.
     pub fn is_positive_definite(m: &DMatrix<f64>) -> bool {
+        if !m.is_square() || m.iter().any(|x| !x.is_finite()) {
+            return false;
+        }
         let sym = (m + m.transpose()).scale(0.5);
         sym.cholesky().is_some()
     }
@@ -132,21 +126,45 @@ impl Stability {
             is_exponentially_stable: Self::is_exponentially_stable(a),
             is_bibo_stable: Self::is_bibo_stable(sys),
             stability_margin: Self::exponential_stability_margin(a),
-            eigenvalues: a.complex_eigenvalues().iter().cloned().collect(),
+            eigenvalues: sys.eigenvalues(),
         }
     }
 
-    /// BIBO (Bounded-Input Bounded-Output) stability check.
-    /// For minimal systems, equivalent to asymptotic stability.
+    /// Only the modes that the input can reach and the output can see count.
     pub fn is_bibo_stable(sys: &StateSpace) -> bool {
-        Self::is_asymptotically_stable(&sys.a)
+        if !sys.is_consistent() {
+            return false;
+        }
+        if Self::is_hurwitz(&sys.a) {
+            return true;
+        }
+        // Keep the controllable part, then the observable part of that.
+        let Some(reach) = range_basis(&Controllability::controllability_matrix(sys)) else {
+            return false;
+        };
+        if reach.ncols() == 0 {
+            return true;
+        }
+        let a = reach.transpose() * &sys.a * &reach;
+        let c = &sys.c * &reach;
+        let (p, n) = c.shape();
+        let mut seen = DMatrix::zeros(n, n * p);
+        let mut block = c.transpose();
+        for i in 0..n {
+            seen.view_mut((0, i * p), (n, p)).copy_from(&block);
+            block = a.transpose() * &block;
+        }
+        match range_basis(&seen) {
+            Some(v) if v.ncols() == 0 => true,
+            Some(v) => Self::is_hurwitz(&(v.transpose() * &a * &v)),
+            None => false,
+        }
     }
 
-    /// Gain margin and phase margin analysis for SISO systems.
-    /// Returns (gain_margin_db, phase_margin_deg).
+    /// Gain and phase margins are not computed by this crate: a state-space
+    /// model alone does not say where the loop is broken. Returns (NaN, NaN).
     pub fn stability_margins(_sys: &StateSpace) -> (f64, f64) {
-        // Placeholder - would need frequency response for full implementation
-        (f64::INFINITY, 180.0)
+        (f64::NAN, f64::NAN)
     }
 }
 
@@ -170,11 +188,40 @@ pub struct SystemStability {
     pub eigenvalues: Vec<num_complex::Complex64>,
 }
 
+/// Orthonormal basis for the column space.
+fn range_basis(m: &DMatrix<f64>) -> Option<DMatrix<f64>> {
+    if m.is_empty() || m.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let svd = m.clone().try_svd(true, false, f64::EPSILON, 10_000)?;
+    let u = svd.u?;
+    let threshold = 1e-10 * svd.singular_values.max();
+    let keep: Vec<usize> = (0..svd.singular_values.len())
+        .filter(|&i| svd.singular_values[i] > threshold)
+        .collect();
+    Some(u.select_columns(keep.iter()))
+}
+
+/// Rank with singular values below `relative` times the larger of 1 and the
+/// largest one counted as zero.
+pub(crate) fn complex_rank(m: &DMatrix<num_complex::Complex64>, relative: f64) -> usize {
+    match m.clone().try_svd(false, false, f64::EPSILON, 10_000) {
+        Some(svd) => {
+            let threshold = relative * svd.singular_values.max().max(1.0);
+            svd.singular_values
+                .iter()
+                .filter(|&&s| s > threshold)
+                .count()
+        }
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     #[test]
     fn test_hurwitz_stable() {

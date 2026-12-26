@@ -31,9 +31,8 @@ impl StateSpace {
         let n = a.nrows();
         let m = b.ncols();
         let p = c.nrows();
-
-        if a.ncols() != n {
-            return Err("A must be square (n × n)".into());
+        if n == 0 || a.ncols() != n {
+            return Err("A must be square (n × n), n at least 1".into());
         }
         if b.nrows() != n {
             return Err("B must have n rows".into());
@@ -44,7 +43,12 @@ impl StateSpace {
         if d.nrows() != p || d.ncols() != m {
             return Err("D must be p × m".into());
         }
-
+        if [&a, &b, &c, &d]
+            .iter()
+            .any(|x| x.iter().any(|v| !v.is_finite()))
+        {
+            return Err("matrix entries must be finite".into());
+        }
         Ok(Self { a, b, c, d })
     }
 
@@ -63,25 +67,48 @@ impl StateSpace {
         self.c.nrows()
     }
 
-    /// Compute the state derivative: ẋ = Ax + Bu
+    /// Whether the public matrices still fit together (they can be changed after `new`).
+    pub fn is_consistent(&self) -> bool {
+        let n = self.a.nrows();
+        n > 0
+            && self.a.ncols() == n
+            && self.b.nrows() == n
+            && self.c.ncols() == n
+            && self.d.shape() == (self.c.nrows(), self.b.ncols())
+    }
+
+    /// A x + B u. A vector or matrix of the wrong size gives NaN.
     pub fn state_derivative(&self, x: &DVector<f64>, u: &DVector<f64>) -> DVector<f64> {
+        let n = self.num_states();
+        if !self.is_consistent() || x.len() != n || u.len() != self.num_inputs() {
+            return DVector::from_element(n, f64::NAN);
+        }
         &self.a * x + &self.b * u
     }
 
-    /// Compute the output: y = Cx + Du
+    /// C x + D u. A vector or matrix of the wrong size gives NaN.
     pub fn output(&self, x: &DVector<f64>, u: &DVector<f64>) -> DVector<f64> {
+        if !self.is_consistent() || x.len() != self.num_states() || u.len() != self.num_inputs() {
+            return DVector::from_element(self.num_outputs(), f64::NAN);
+        }
         &self.c * x + &self.d * u
     }
 
     /// Euler integration step.
     pub fn euler_step(&self, x: &DVector<f64>, u: &DVector<f64>, dt: f64) -> DVector<f64> {
         let dx = self.state_derivative(x, u);
+        if x.len() != dx.len() {
+            return dx;
+        }
         x + dx.scale(dt)
     }
 
     /// Runge-Kutta 4th order integration step.
     pub fn rk4_step(&self, x: &DVector<f64>, u: &DVector<f64>, dt: f64) -> DVector<f64> {
         let k1 = self.state_derivative(x, u);
+        if x.len() != k1.len() {
+            return k1;
+        }
         let k2 = self.state_derivative(&(x + k1.scale(dt / 2.0)), u);
         let k3 = self.state_derivative(&(x + k2.scale(dt / 2.0)), u);
         let k4 = self.state_derivative(&(x + k3.scale(dt)), u);
@@ -122,9 +149,9 @@ impl StateSpace {
         states
     }
 
-    /// Compute eigenvalues of the A matrix.
+    /// Eigenvalues of A; a single NaN if they cannot be computed.
     pub fn eigenvalues(&self) -> Vec<num_complex::Complex64> {
-        self.a.complex_eigenvalues().iter().cloned().collect()
+        eigenvalues(&self.a)
     }
 
     /// Matrix exponential e^(At) using Padé approximation (scaling and squaring).
@@ -133,93 +160,75 @@ impl StateSpace {
         matrix_exp(&at)
     }
 
-    /// Compute the discrete-time state-space representation via zero-order hold.
-    /// Ad = e^(A·Ts), Bd = ∫₀^Ts e^(A·τ) dτ · B
+    /// Zero-order-hold discretisation, from the exponential of [[A, B], [0, 0]] ts.
     pub fn discretize(&self, ts: f64) -> StateSpace {
-        let n = self.num_states();
-        let ad = self.matrix_exp_at(ts);
-
-        // Approximate Bd using Taylor series: A^{-1}(Ad - I)B
-        // Or via series: Bd = Σ (A^k * ts^(k+1) / (k+1)!) * B
-        let mut bd_term = DMatrix::identity(n, n);
-        let mut bd = DMatrix::zeros(n, n);
-        for k in 0..20 {
-            let coeff = ts.powi(k as i32 + 1) / Self::factorial(k + 1);
-            bd += bd_term.clone() * coeff;
-            bd_term = &bd_term * &self.a;
+        let (n, m) = (self.num_states(), self.num_inputs());
+        let mut block = DMatrix::zeros(n + m, n + m);
+        if self.is_consistent() {
+            block.view_mut((0, 0), (n, n)).copy_from(&self.a);
+            block.view_mut((0, n), (n, m)).copy_from(&self.b);
+        } else {
+            block.fill(f64::NAN);
         }
-        bd *= &self.b;
-
+        let e = matrix_exp(&(block * ts));
         StateSpace {
-            a: ad,
-            b: bd,
+            a: e.view((0, 0), (n, n)).into_owned(),
+            b: e.view((0, n), (n, m)).into_owned(),
             c: self.c.clone(),
             d: self.d.clone(),
         }
     }
 
-    fn factorial(n: usize) -> f64 {
-        let mut f = 1.0_f64;
-        for i in 2..=n {
-            f *= i as f64;
-        }
-        f
-    }
-
-    /// Closed-loop system with state feedback u = -Kx.
-    /// Returns new system: ẋ = (A - BK)x, y = Cx (D=0).
+    /// State feedback u = r − K x: (A − BK, B, C − DK, D), with r the new input.
     pub fn closed_loop(&self, k: &DMatrix<f64>) -> Result<StateSpace, String> {
-        if k.nrows() != self.num_inputs() || k.ncols() != self.num_states() {
+        if !self.is_consistent() || k.nrows() != self.num_inputs() || k.ncols() != self.num_states()
+        {
             return Err("K must be m × n".into());
         }
-        let a_cl = &self.a - &self.b * k;
-        let d_cl = DMatrix::zeros(self.num_outputs(), self.num_inputs());
         Ok(StateSpace {
-            a: a_cl,
-            b: DMatrix::zeros(self.num_states(), self.num_inputs()),
-            c: self.c.clone(),
-            d: d_cl,
+            a: &self.a - &self.b * k,
+            b: self.b.clone(),
+            c: &self.c - &self.d * k,
+            d: self.d.clone(),
         })
     }
 }
 
 /// Compute matrix exponential using scaling and squaring with Padé approximation.
 pub fn matrix_exp(a: &DMatrix<f64>) -> DMatrix<f64> {
-    let n = a.nrows();
-    if a.iter().all(|x| *x == 0.0) {
-        return DMatrix::identity(n, n);
-    }
-
-    // Scale A so that ||A / 2^s|| < 0.5
-    let mut s = 0usize;
+    let (n, cols) = a.shape();
     let norm = a.norm();
-    while norm / 2.0_f64.powi(s as i32) > 0.5 {
+    if n != cols || !norm.is_finite() {
+        return DMatrix::from_element(n, cols, f64::NAN);
+    }
+    let mut s = 0i32;
+    while norm / 2.0_f64.powi(s) > 0.5 {
         s += 1;
     }
-
-    let scale = 2.0_f64.powi(-(s as i32));
-    let ascaled = a.scale(scale);
-
-    // [6/6] Padé approximant
-    let i = DMatrix::identity(n, n);
-
-    // Taylor series for exp(A)
-    let mut exp = i.clone();
-    let mut term = i.clone();
-    let mut factorial = 1.0_f64;
-    for k in 1..=30 {
-        term = &term * &ascaled;
-        factorial *= k as f64;
-        let coeff = 1.0 / factorial;
-        exp += &term * coeff;
+    let scaled = a.scale(2.0_f64.powi(-s));
+    let mut exp = DMatrix::identity(n, n);
+    let mut term = DMatrix::identity(n, n);
+    for k in 1..=20 {
+        term = &term * &scaled / k as f64;
+        exp += &term;
     }
-
-    // Square back
     for _ in 0..s {
         exp = &exp * &exp;
     }
-
     exp
+}
+
+/// Eigenvalues of a square matrix, or a single NaN when there is no answer
+/// (not square, empty, not finite, or the iteration did not finish).
+pub(crate) fn eigenvalues(a: &DMatrix<f64>) -> Vec<num_complex::Complex64> {
+    let unknown = vec![num_complex::Complex64::new(f64::NAN, f64::NAN)];
+    if a.is_empty() || !a.is_square() || a.iter().any(|x| !x.is_finite()) {
+        return unknown;
+    }
+    match nalgebra::Schur::try_new(a.clone(), f64::EPSILON, 10_000) {
+        Some(s) => s.complex_eigenvalues().iter().cloned().collect(),
+        None => unknown,
+    }
 }
 
 #[cfg(test)]

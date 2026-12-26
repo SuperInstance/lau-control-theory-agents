@@ -1,7 +1,8 @@
 //! H∞ control: robust control minimizing worst-case disturbance amplification
 
-use nalgebra::DMatrix;
 use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
+use num_complex::Complex64;
 
 /// H∞ robust controller design.
 ///
@@ -11,56 +12,69 @@ use crate::state_space::StateSpace;
 pub struct HInfinity;
 
 impl HInfinity {
-    /// Compute the H∞ norm of a system (upper bound via eigenvalue test).
-    ///
-    /// The H∞ norm is the supremum of the maximum singular value of G(jω)
-    /// over all frequencies ω.
+    /// Largest gain over all frequencies, found by sampling around the poles and
+    /// refining the peaks. Infinity if A is not stable, NaN if it is not known.
     pub fn h_inf_norm(sys: &StateSpace, num_freqs: usize) -> f64 {
-        let mut max_sv = 0.0_f64;
-        for i in 0..num_freqs {
-            let omega = if i == 0 {
-                0.001
-            } else {
-                (i as f64 / num_freqs as f64) * 100.0
-            };
-            let sv = Self::max_singular_value_at_freq(sys, omega);
-            max_sv = max_sv.max(sv);
+        let eigs = sys.eigenvalues();
+        if !sys.is_consistent() || eigs.iter().any(|e| !e.re.is_finite()) {
+            return f64::NAN;
         }
-        max_sv
+        if eigs.iter().any(|e| e.re >= 0.0) {
+            return f64::INFINITY;
+        }
+        let slow = eigs.iter().map(|e| e.norm()).fold(f64::INFINITY, f64::min);
+        let fast = eigs.iter().map(|e| e.norm()).fold(0.0, f64::max);
+        let (low, high) = (slow * 1e-3, fast * 1e3);
+        let count = num_freqs.clamp(200, 100_000);
+        let mut freqs: Vec<f64> = (0..count)
+            .map(|i| low * (high / low).powf(i as f64 / (count - 1) as f64))
+            .chain(eigs.iter().flat_map(|e| [e.norm(), e.im.abs()]))
+            .chain([0.0])
+            .collect();
+        freqs.sort_by(f64::total_cmp);
+        let gain = |w| Self::max_singular_value_at_freq(sys, w);
+        let gains: Vec<f64> = freqs.iter().map(|&w| gain(w)).collect();
+        if gains.iter().any(|g| g.is_nan()) {
+            return f64::NAN;
+        }
+        // The value at infinite frequency is the gain of D.
+        let mut best = gains
+            .iter()
+            .cloned()
+            .fold(largest_gain(&sys.d.map(Complex64::from)), f64::max);
+        let mut peaks: Vec<usize> = (1..freqs.len() - 1)
+            .filter(|&i| gains[i] >= gains[i - 1] && gains[i] >= gains[i + 1])
+            .collect();
+        peaks.sort_by(|&i, &j| gains[j].total_cmp(&gains[i]));
+        for &i in peaks.iter().take(16) {
+            let (mut a, mut b) = (freqs[i - 1], freqs[i + 1]);
+            for _ in 0..80 {
+                let third = (b - a) / 3.0;
+                if gain(a + third) < gain(b - third) {
+                    a += third;
+                } else {
+                    b -= third;
+                }
+            }
+            best = best.max(gain(0.5 * (a + b)));
+        }
+        best
     }
 
-    /// Compute the maximum singular value of G(jω) = C(jωI - A)^{-1}B + D.
+    /// Largest singular value of C (jωI − A)⁻¹ B + D.
     pub fn max_singular_value_at_freq(sys: &StateSpace, omega: f64) -> f64 {
+        if !sys.is_consistent() || !omega.is_finite() {
+            return f64::NAN;
+        }
         let n = sys.num_states();
-        let eye = DMatrix::identity(n, n);
-
-        // jωI - A (complex; we'll use real block form)
-        // [A_11 - jω, A_12; A_21, A_22 - jω] — for simplicity, use real matrices
-        // G(jω) ≈ C * ((jω)²I + A²)^{-1} * ((jω)I + A) * B + D
-        // Actually, let's use: G(jω) = C * inv(jωI - A) * B + D
-        // For real A, inv(jωI - A) = inv(-(A² + ω²I)) * (A - jωI)
-        // G(jω) = C * [-(A² + ω²I)]^{-1} * (A - jωI) * B + D
-
-        let a2 = &sys.a * &sys.a;
-        let m_matrix = &a2 + &eye.scale(omega * omega);
-        let m_inv = match m_matrix.try_inverse() {
-            Some(inv) => inv,
-            None => return f64::INFINITY,
+        let resolvent = DMatrix::from_fn(n, n, |i, j| {
+            let jw = if i == j { omega } else { 0.0 };
+            Complex64::new(-sys.a[(i, j)], jw)
+        });
+        let Some(x) = resolvent.lu().solve(&sys.b.map(Complex64::from)) else {
+            return f64::INFINITY;
         };
-
-        // Real part: C * (-m_inv) * A * B + D
-        let g_real = &sys.c * &m_inv.scale(-1.0) * &sys.a * &sys.b + &sys.d;
-        // Imaginary part: C * (-m_inv) * (-ωI) * B = C * m_inv * ωI * B
-        let g_imag = &sys.c * &m_inv.scale(omega) * &sys.b;
-
-        // Maximum singular value ≈ sqrt(max eigenvalue of G*G^H)
-        // = sqrt(max eigenvalue of [Re² + Im²])
-        let g_combined = &g_real * &g_real.transpose() + &g_imag * &g_imag.transpose();
-
-        // Largest eigenvalue
-        let eigs = g_combined.symmetric_eigenvalues();
-        let max_eig = eigs.iter().fold(0.0_f64, |a, &b| a.max(b));
-        max_eig.sqrt().max(0.0)
+        largest_gain(&(sys.c.map(Complex64::from) * x + sys.d.map(Complex64::from)))
     }
 
     /// Compute the structured singular value (μ) upper bound.
@@ -74,62 +88,67 @@ impl HInfinity {
         Self::h_inf_norm(sys, num_freqs) < gamma
     }
 
-    /// Design an H∞ controller using the gamma-iteration approach.
-    /// Returns the controller matrices if a solution exists.
-    pub fn design(
-        sys: &StateSpace,
-        gamma: f64,
-    ) -> Result<HInfResult, String> {
+    /// State feedback u = −K x for x' = Ax + Bu + w with z = [x; u], from the
+    /// H∞ Riccati equation. Fails if the gain from w to z cannot be kept below γ.
+    /// `closed_loop` in the result is that system from w to z.
+    pub fn design(sys: &StateSpace, gamma: f64) -> Result<HInfResult, String> {
         let n = sys.num_states();
         let m = sys.num_inputs();
-
-        // Simplified H∞ design: state feedback minimizing H∞ norm
-        // Using the bounded real lemma: minimize γ such that
-        // [A^T P + PA + γ^{-2} P B₁ B₁^T P  PB₂  C^T]
-        // [B₂^T P                          -I    D^T]
-        // [C                               D    -γ²I] < 0
-
-        // For state feedback: u = Kx
-        // Start with LQR-like approach with modified cost
-        let q = DMatrix::identity(n, n);
-        let r = DMatrix::identity(m, m) * (gamma * gamma);
-
-        // Use LQR as a starting point for H∞ design
-        let lqr_result = crate::lqr::Lqr::solve(sys, &q, &r)?;
-
-        // Iterate on gamma
-        let best_gamma = gamma;
-        let best_k = lqr_result.k.clone();
-
-        // Check the actual H∞ norm of the closed-loop
-        let cl = sys.closed_loop(&best_k)?;
-
-        // The closed-loop H∞ norm from d to y is bounded
-        let h_norm = Self::h_inf_norm(&cl, 200);
-
+        if !sys.is_consistent() || !(gamma > 0.0 && gamma.is_finite()) {
+            return Err("need a consistent system and a positive, finite gamma".into());
+        }
+        let identity = DMatrix::identity(n, n);
+        let g = &sys.b * sys.b.transpose() - &identity / (gamma * gamma);
+        let unreachable = || format!("no state feedback found for gamma = {gamma}");
+        let p = crate::lqr::care(&sys.a, &g, &identity).ok_or_else(unreachable)?;
+        if p.clone().cholesky().is_none() {
+            return Err(unreachable());
+        }
+        let k = sys.b.transpose() * &p;
+        let mut c = DMatrix::zeros(n + m, n);
+        c.view_mut((0, 0), (n, n)).copy_from(&identity);
+        c.view_mut((n, 0), (m, n)).copy_from(&(-&k));
+        let cl = StateSpace {
+            a: &sys.a - &sys.b * &k,
+            b: identity,
+            c,
+            d: DMatrix::zeros(n + m, n),
+        };
+        let norm = Self::h_inf_norm(&cl, 200);
+        if !(norm < gamma) {
+            return Err(unreachable());
+        }
         Ok(HInfResult {
-            k: best_k,
-            gamma: best_gamma,
-            achieved_h_inf_norm: h_norm,
+            k,
+            gamma,
+            achieved_h_inf_norm: norm,
             closed_loop: cl,
         })
     }
 
-    /// Compute sensitivity function (S = (I + GK)^{-1}) H∞ norm.
+    /// Norm of S = (I + L)⁻¹ at the plant input, L = K (sI − A)⁻¹ B.
+    /// NaN if K does not fit, infinity if A − BK is not stable.
     pub fn sensitivity_norm(sys: &StateSpace, k: &DMatrix<f64>, num_freqs: usize) -> f64 {
-        let cl = sys.closed_loop(k).unwrap_or_else(|_| sys.clone());
+        let Ok(mut cl) = sys.closed_loop(k) else {
+            return f64::NAN;
+        };
+        cl.c = -k;
+        cl.d = DMatrix::identity(sys.num_inputs(), sys.num_inputs());
         Self::h_inf_norm(&cl, num_freqs)
     }
 
-    /// Complementary sensitivity (T = GK(I + GK)^{-1}) approximation.
+    /// Norm of T = I − S. NaN and infinity as for `sensitivity_norm`.
     pub fn complementary_sensitivity_norm(
         sys: &StateSpace,
         k: &DMatrix<f64>,
         num_freqs: usize,
     ) -> f64 {
-        // T = I - S, so ||T||∞ ≤ 1 + ||S||∞
-        let s_norm = Self::sensitivity_norm(sys, k, num_freqs);
-        s_norm + 1.0
+        let Ok(mut cl) = sys.closed_loop(k) else {
+            return f64::NAN;
+        };
+        cl.c = k.clone();
+        cl.d = DMatrix::zeros(sys.num_inputs(), sys.num_inputs());
+        Self::h_inf_norm(&cl, num_freqs)
     }
 }
 
@@ -144,6 +163,19 @@ pub struct HInfResult {
     pub achieved_h_inf_norm: f64,
     /// Closed-loop system
     pub closed_loop: StateSpace,
+}
+
+fn largest_gain(m: &DMatrix<Complex64>) -> f64 {
+    if m.is_empty() {
+        return 0.0;
+    }
+    if m.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+        return f64::NAN;
+    }
+    match m.clone().try_svd(false, false, f64::EPSILON, 10_000) {
+        Some(svd) => svd.singular_values.max(),
+        None => f64::NAN,
+    }
 }
 
 #[cfg(test)]

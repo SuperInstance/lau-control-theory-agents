@@ -1,7 +1,7 @@
 //! Pontryagin's Maximum Principle: necessary conditions for optimality
 
-use nalgebra::{DMatrix, DVector};
 use crate::state_space::StateSpace;
+use nalgebra::{DMatrix, DVector};
 
 /// Pontryagin's Maximum Principle solver.
 ///
@@ -17,10 +17,7 @@ use crate::state_space::StateSpace;
 pub struct Pontryagin;
 
 impl Pontryagin {
-    /// Solve a linear quadratic optimal control problem using Pontryagin's principle.
-    ///
-    /// minimizes J = ½ x(T)^T S x(T) + ½ ∫₀^T (x^T Q x + u^T R u) dt
-    /// subject to ẋ = Ax + Bu
+    /// Finite-horizon LQ problem by the backward Riccati equation (RK4).
     pub fn solve_lqp(
         sys: &StateSpace,
         q: &DMatrix<f64>,
@@ -29,27 +26,27 @@ impl Pontryagin {
         t_final: f64,
         num_steps: usize,
     ) -> Result<PontryaginResult, String> {
-        let _n = sys.num_states();
-        let _m = sys.num_inputs();
-
+        let n = sys.num_states();
+        let m = sys.num_inputs();
+        if !sys.is_consistent()
+            || q.shape() != (n, n)
+            || s_final.shape() != (n, n)
+            || r.shape() != (m, m)
+        {
+            return Err("Q and S must be n × n and R m × m".into());
+        }
+        if !(t_final > 0.0 && t_final.is_finite()) || !(1..=100_000).contains(&num_steps) {
+            return Err("need a positive horizon and 1 to 100000 steps".into());
+        }
         let r_inv = r.clone().try_inverse().ok_or("R must be invertible")?;
-
         let dt = t_final / num_steps as f64;
-        // Use sub-stepping for the stiff Riccati ODE
         let sub_steps = 10;
         let dt_fine = dt / sub_steps as f64;
-
-        // Solve using the Riccati differential equation:
-        // Ṡ = -A^T S - S A + S B R^{-1} B^T S - Q
-        // with S(T) = S_final
-        // Integrate backwards from T to 0
         let mut s_matrices = Vec::with_capacity(num_steps + 1);
         let mut s = s_final.clone();
         s_matrices.push(s.clone());
-
         for _ in 0..num_steps {
             for _ in 0..sub_steps {
-                // RK4 backward integration with fine step
                 let ds1 = Self::riccati_derivative(&sys.a, &sys.b, q, &r_inv, &s);
                 let s2 = &s - &ds1.scale(dt_fine / 2.0);
                 let ds2 = Self::riccati_derivative(&sys.a, &sys.b, q, &r_inv, &s2);
@@ -57,20 +54,18 @@ impl Pontryagin {
                 let ds3 = Self::riccati_derivative(&sys.a, &sys.b, q, &r_inv, &s3);
                 let s4 = &s - &ds3.scale(dt_fine);
                 let ds4 = Self::riccati_derivative(&sys.a, &sys.b, q, &r_inv, &s4);
-
                 s = &s - (ds1 + ds2.scale(2.0) + ds3.scale(2.0) + ds4).scale(dt_fine / 6.0);
+            }
+            if s.iter().any(|x| !x.is_finite()) {
+                return Err("the Riccati integration blew up; use more steps".into());
             }
             s_matrices.push(s.clone());
         }
-
-        // Reverse to get S(0) ... S(T)
         s_matrices.reverse();
-
-        // Compute optimal control: u*(t) = -R^{-1} B^T S(t) x(t)
-        let k_matrices: Vec<DMatrix<f64>> = s_matrices.iter()
-            .map(|s_mat| &r_inv * &sys.b.transpose() * s_mat)
+        let k_matrices: Vec<DMatrix<f64>> = s_matrices
+            .iter()
+            .map(|s_mat| &r_inv * sys.b.transpose() * s_mat)
             .collect();
-
         Ok(PontryaginResult {
             s_matrices,
             k_matrices,
@@ -92,52 +87,44 @@ impl Pontryagin {
         -a.transpose() * s - s * a + s * &brinvbt * s - q
     }
 
-    /// Simulate the optimal trajectory using the time-varying feedback.
+    /// Follows the feedback law from x0. An x0 or result that does not fit the
+    /// system gives NaN states.
     pub fn simulate_optimal(
         sys: &StateSpace,
         result: &PontryaginResult,
         x0: &DVector<f64>,
     ) -> OptimalTrajectory {
         let dt = result.dt;
-        let _n = sys.num_states();
-        let _m = sys.num_inputs();
-
-        let mut states = Vec::with_capacity(result.num_steps + 1);
-        let mut controls = Vec::with_capacity(result.num_steps + 1);
-        let mut costates = Vec::with_capacity(result.num_steps + 1);
-        let mut times = Vec::with_capacity(result.num_steps + 1);
-
-        let mut x = x0.clone();
-        states.push(x.clone());
-        times.push(0.0);
-
-        for i in 0..result.num_steps {
-            let k = &result.k_matrices[i];
-            let u = -k * &x;
-            controls.push(u.clone());
-
-            // Costate: λ = S(t) x(t)
-            let lambda = &result.s_matrices[i] * &x;
-            costates.push(lambda);
-
-            // RK4 forward integration
-            let k1 = sys.state_derivative(&x, &u);
-            let k2 = sys.state_derivative(&(&x + k1.scale(dt / 2.0)), &u);
-            let k3 = sys.state_derivative(&(&x + k2.scale(dt / 2.0)), &u);
-            let k4 = sys.state_derivative(&(&x + k3.scale(dt)), &u);
-            x = &x + (k1 + k2.scale(2.0) + k3.scale(2.0) + k4).scale(dt / 6.0);
-
-            states.push(x.clone());
-            times.push((i + 1) as f64 * dt);
+        let n = sys.num_states();
+        let shape = (sys.num_inputs(), n);
+        let fits = x0.len() == n
+            && !result.k_matrices.is_empty()
+            && result.k_matrices.len() == result.s_matrices.len()
+            && result.k_matrices.iter().all(|k| k.shape() == shape)
+            && result.s_matrices.iter().all(|s| s.shape() == (n, n));
+        let mut x = if fits {
+            x0.clone()
+        } else {
+            DVector::from_element(n, f64::NAN)
+        };
+        let mut states = vec![x.clone()];
+        let mut controls = Vec::new();
+        let mut costates = Vec::new();
+        let mut times = vec![0.0];
+        if !fits {
+            controls.push(DVector::from_element(sys.num_inputs(), f64::NAN));
         }
-
-        // Final control
-        let k = &result.k_matrices[result.num_steps - 1];
-        let u = -k * &x;
-        controls.push(u.clone());
-        let lambda = &result.s_matrices[result.num_steps - 1] * &x;
-        costates.push(lambda);
-
+        let count = if fits { result.k_matrices.len() } else { 0 };
+        for i in 0..count {
+            let u = -&result.k_matrices[i] * &x;
+            controls.push(u.clone());
+            costates.push(&result.s_matrices[i] * &x);
+            if i + 1 < count {
+                x = sys.rk4_step(&x, &u, dt);
+                states.push(x.clone());
+                times.push((i + 1) as f64 * dt);
+            }
+        }
         OptimalTrajectory {
             times,
             states,
@@ -157,13 +144,21 @@ impl Pontryagin {
         a: &DMatrix<f64>,
         b: &DMatrix<f64>,
     ) -> f64 {
-        let lx = 0.5 * (x.transpose() * q * x)[(0, 0)];
-        let lu = 0.5 * (u.transpose() * r * u)[(0, 0)];
-        let dynamics = (lambda.transpose() * (a * x + b * u))[(0, 0)];
-        lx + lu + dynamics
+        let (n, m) = (x.len(), u.len());
+        if lambda.len() != n
+            || q.shape() != (n, n)
+            || r.shape() != (m, m)
+            || a.shape() != (n, n)
+            || b.shape() != (n, m)
+        {
+            return f64::NAN;
+        }
+        let lx = 0.5 * x.dot(&(q * x));
+        let lu = 0.5 * u.dot(&(r * u));
+        lx + lu + lambda.dot(&(a * x + b * u))
     }
 
-    /// Verify the necessary conditions of the maximum principle.
+    /// Checks only the stationarity condition R u + Bᵀλ = 0.
     pub fn verify_conditions(
         trajectory: &OptimalTrajectory,
         sys: &StateSpace,
@@ -171,35 +166,37 @@ impl Pontryagin {
         r: &DMatrix<f64>,
         tolerance: f64,
     ) -> ConditionCheck {
-        let r_inv = r.clone().try_inverse();
-        let mut passed = true;
         let mut violations = Vec::new();
-
-        // Check that Hamiltonian is minimized at each point
-        if let Some(_r_inv) = r_inv {
-            for i in 0..trajectory.states.len().min(trajectory.costates.len()) {
-                let _x = &trajectory.states[i];
-                let u = &trajectory.controls[i];
-                let lambda = &trajectory.costates[i];
-
-                // Optimal u should satisfy: ∂H/∂u = 0 → R u + B^T λ = 0
-                let dh_du = r * u + sys.b.transpose() * lambda;
-                if dh_du.norm() > tolerance {
-                    violations.push(format!(
-                        "t={:.3}: ∂H/∂u = {:.6} (should be ~0)",
-                        trajectory.times[i.min(trajectory.times.len() - 1)],
-                        dh_du.norm()
-                    ));
-                    passed = false;
+        let count = trajectory.controls.len();
+        let m = sys.num_inputs();
+        if count == 0 || trajectory.costates.len() != count || r.shape() != (m, m) {
+            violations.push("nothing to check, or sizes do not fit".into());
+        } else {
+            for (i, (u, lambda)) in trajectory
+                .controls
+                .iter()
+                .zip(&trajectory.costates)
+                .enumerate()
+            {
+                let norm = if u.len() == m && lambda.len() == sys.num_states() {
+                    (r * u + sys.b.transpose() * lambda).norm()
+                } else {
+                    f64::NAN
+                };
+                if !(norm <= tolerance) {
+                    violations.push(format!("step {i}: ∂H/∂u = {norm:.6} (should be ~0)"));
                 }
             }
         }
-
-        ConditionCheck { passed, violations }
+        ConditionCheck {
+            passed: violations.is_empty(),
+            violations,
+        }
     }
 
-    /// Solve minimum-time problem (time-optimal control).
-    /// For a double integrator, this yields bang-bang control.
+    /// Time-optimal control from rest at the origin with |u| ≤ u_max, for two
+    /// cases only: a one-state system, and a double integrator (x1' = x2,
+    /// x2' = b u) moving to a target at rest. Other systems are not supported.
     pub fn solve_minimum_time(
         sys: &StateSpace,
         u_max: f64,
@@ -208,40 +205,78 @@ impl Pontryagin {
         max_steps: usize,
     ) -> Result<MinimumTimeResult, String> {
         let n = sys.num_states();
+        let unsupported = "not supported: only one-state systems and the double integrator";
+        if !sys.is_consistent() || sys.num_inputs() != 1 || n > 2 || x_target.len() != n {
+            return Err(unsupported.into());
+        }
+        if !(u_max > 0.0 && u_max.is_finite() && dt > 0.0 && dt.is_finite())
+            || x_target.iter().any(|x| !x.is_finite())
+        {
+            return Err("u_max and dt must be positive and the target finite".into());
+        }
+        let (a, b) = (&sys.a, &sys.b);
+        // The first input value, the time it is held, and the total time.
+        let (first, switch, t_final) = if n == 1 {
+            let (a, b, target) = (a[(0, 0)], b[(0, 0)], x_target[0]);
+            let u = u_max * (target * b).signum();
+            let time = if target == 0.0 {
+                0.0
+            } else if a == 0.0 {
+                target / (b * u)
+            } else {
+                (a * target / (b * u)).ln_1p() / a
+            };
+            (u, time, time)
+        } else {
+            let integrator = a[(0, 0)] == 0.0
+                && a[(0, 1)] == 1.0
+                && a[(1, 0)] == 0.0
+                && a[(1, 1)] == 0.0
+                && b[(0, 0)] == 0.0;
+            if !integrator || x_target[1] != 0.0 {
+                return Err(unsupported.into());
+            }
+            let (b, distance) = (b[(1, 0)], x_target[0]);
+            let half = (distance.abs() / (b.abs() * u_max)).sqrt();
+            (u_max * (distance * b).signum(), half, 2.0 * half)
+        };
+        if !(t_final >= 0.0 && t_final.is_finite()) {
+            return Err("the target cannot be reached".into());
+        }
+        let steps = (t_final / dt).ceil();
+        if !(steps <= max_steps.min(1_000_000) as f64) {
+            return Err("max_steps is too small for this target".into());
+        }
+        // Exact motion under a constant input for a time h.
+        let advance = |x: &DVector<f64>, u: f64, h: f64| {
+            let mut block = DMatrix::zeros(n + 1, n + 1);
+            block.view_mut((0, 0), (n, n)).copy_from(a);
+            block.view_mut((0, n), (n, 1)).copy_from(b);
+            let e = crate::state_space::matrix_exp(&(block * h));
+            e.view((0, 0), (n, n)) * x + e.view((0, n), (n, 1)).column(0) * u
+        };
         let mut x = DVector::zeros(n);
         let mut states = vec![x.clone()];
         let mut controls = Vec::new();
         let mut times = vec![0.0];
-
-        // Simple approach: use bang-bang with switching based on switching curve
-        for step in 0..max_steps {
-            let error = x_target - &x;
-
-            // Determine control direction using switching function
-            // For LQR-like approximation of time-optimal control
-            let switching = sys.b.transpose() * &error;
-            let u = if switching[0] > 0.0 {
-                u_max
+        let mut t = 0.0;
+        for step in 1..=steps as usize {
+            let next = if step == steps as usize {
+                t_final
             } else {
-                -u_max
+                step as f64 * dt
             };
-
-            let u_vec = DVector::from_element(sys.num_inputs(), u);
-            controls.push(u_vec.clone());
-
-            let dx = sys.state_derivative(&x, &u_vec);
-            x = &x + dx.scale(dt);
-
+            let u = if t < switch { first } else { -first };
+            x = if t < switch && switch < next {
+                advance(&advance(&x, first, switch - t), -first, next - switch)
+            } else {
+                advance(&x, u, next - t)
+            };
+            t = next;
+            controls.push(DVector::from_element(1, u));
             states.push(x.clone());
-            times.push((step + 1) as f64 * dt);
-
-            if error.norm() < 0.01 {
-                break;
-            }
+            times.push(t);
         }
-
-        let t_final = times.last().copied().unwrap_or(0.0);
-
         Ok(MinimumTimeResult {
             states,
             controls,
@@ -274,27 +309,27 @@ pub struct OptimalTrajectory {
 }
 
 impl OptimalTrajectory {
-    /// Compute total cost along trajectory.
+    /// Left Riemann sum of the running cost; the last sample ends the horizon.
     pub fn total_cost(&self, q: &DMatrix<f64>, r: &DMatrix<f64>, dt: f64) -> f64 {
+        let intervals = self.states.len().saturating_sub(1).min(self.controls.len());
         let mut cost = 0.0;
-        for i in 0..self.states.len().min(self.controls.len()) {
-            let x = &self.states[i];
-            let u = &self.controls[i];
-            let stage_cost = 0.5 * (x.transpose() * q * x)[(0, 0)]
-                + 0.5 * (u.transpose() * r * u)[(0, 0)];
-            cost += stage_cost * dt;
+        for (x, u) in self.states.iter().zip(&self.controls).take(intervals) {
+            if q.shape() != (x.len(), x.len()) || r.shape() != (u.len(), u.len()) {
+                return f64::NAN;
+            }
+            cost += 0.5 * (x.dot(&(q * x)) + u.dot(&(r * u))) * dt;
         }
         cost
     }
 
-    /// Get final state.
+    /// Panics only for a trajectory built by hand with no states.
     pub fn final_state(&self) -> &DVector<f64> {
-        self.states.last().unwrap()
+        &self.states[self.states.len() - 1]
     }
 
     /// Get final control.
     pub fn final_control(&self) -> &DVector<f64> {
-        self.controls.last().unwrap()
+        &self.controls[self.controls.len() - 1]
     }
 }
 
@@ -317,9 +352,9 @@ pub struct MinimumTimeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use approx::assert_relative_eq;
     use nalgebra::dmatrix;
     use nalgebra::dvector;
-    use approx::assert_relative_eq;
 
     fn double_integrator() -> StateSpace {
         let a = dmatrix![0.0, 1.0; 0.0, 0.0];

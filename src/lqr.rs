@@ -1,7 +1,7 @@
 //! Linear Quadratic Regulator (LQR): optimal control via Riccati equation
 
-use nalgebra::DMatrix;
 use crate::state_space::StateSpace;
+use nalgebra::DMatrix;
 
 /// LQR controller design.
 ///
@@ -12,8 +12,8 @@ use crate::state_space::StateSpace;
 pub struct Lqr;
 
 impl Lqr {
-    /// Solve the continuous-time algebraic Riccati equation:
-    /// A^T P + P A - P B R^{-1} B^T P + Q = 0
+    /// Continuous-time LQR. Q must be symmetric positive semidefinite, R symmetric
+    /// positive definite. Fails if no stabilising solution is found.
     pub fn solve(
         sys: &StateSpace,
         q: &DMatrix<f64>,
@@ -21,114 +21,47 @@ impl Lqr {
     ) -> Result<LqrResult, String> {
         let n = sys.num_states();
         let m = sys.num_inputs();
-
+        if !sys.is_consistent() {
+            return Err("system matrices do not fit together".into());
+        }
         if q.nrows() != n || q.ncols() != n {
             return Err("Q must be n × n".into());
         }
         if r.nrows() != m || r.ncols() != m {
             return Err("R must be m × m".into());
         }
-
-        let r_inv = r.clone().try_inverse().ok_or("R must be invertible")?;
-        let brinvbt = &sys.b * &r_inv * &sys.b.transpose();
-
-        // Solve CARE using iterative method
-        let p = Self::solve_care(&sys.a, &brinvbt, q)?;
-
-        let k = &r_inv * &sys.b.transpose() * &p;
+        let symmetric = |x: &DMatrix<f64>| {
+            x.iter().all(|v| v.is_finite()) && (x - x.transpose()).norm() <= 1e-9 * x.norm()
+        };
+        if !symmetric(q) || !symmetric(r) {
+            return Err("Q and R must be symmetric and finite".into());
+        }
+        let q_eig = nalgebra::SymmetricEigen::try_new(q.clone(), f64::EPSILON, 10_000)
+            .ok_or("could not check Q")?;
+        if q_eig.eigenvalues.iter().any(|&v| v < -1e-9 * q.norm()) {
+            return Err("Q must be positive semidefinite".into());
+        }
+        let chol = r.clone().cholesky().ok_or("R must be positive definite")?;
+        let r_inv = chol.inverse();
+        let brinvbt = &sys.b * &r_inv * sys.b.transpose();
+        let p = care(&sys.a, &brinvbt, q)
+            .ok_or("no stabilising solution of the Riccati equation was found")?;
+        let k = &r_inv * sys.b.transpose() * &p;
         let a_cl = &sys.a - &sys.b * &k;
-
-        Ok(LqrResult {
-            k,
-            p,
-            a_cl,
-            r_inv,
-        })
-    }
-
-    /// Solve CARE using Smith's method (iterative doubling).
-    fn solve_care(
-        a: &DMatrix<f64>,
-        brinvbt: &DMatrix<f64>,
-        q: &DMatrix<f64>,
-    ) -> Result<DMatrix<f64>, String> {
-        let n = a.nrows();
-        let eye = DMatrix::identity(n, n);
-
-        // Use simple iteration: solve as Lyapunov with Newton's method
-        // P_{k+1} from A_k^T P_{k+1} + P_{k+1} A_k = -(Q + P_k B R^{-1} B^T P_k)
-        // where A_k = A - B R^{-1} B^T P_k
-
-        // Initial guess: solve Lyapunov for stable part
-        let mut p = DMatrix::zeros(n, n);
-
-        // Warm up with a small dt discretization approach
-        let dt = 0.001;
-        let ad = &eye + a * dt;
-        let bd_q = q * dt;
-
-        for _ in 0..5 {
-            let a_cl = &ad - brinvbt * (&p * dt);
-            match a_cl.try_inverse() {
-                Some(a_cl_inv) => {
-                    p = &a_cl_inv.transpose() * &p * &a_cl_inv + &bd_q;
-                }
-                None => {
-                    p = p.clone() + &bd_q;
-                }
-            }
-        }
-
-        // Now refine using Newton iteration with Lyapunov solver
-        for _ in 0..500 {
-            let a_k = a - (brinvbt * &p);
-            let rhs = q + &p * brinvbt * &p;
-
-            // Solve A_k^T P_new + P_new A_k + rhs = 0
-            // Using small dt: P_new ≈ (I - dt*A_k^T)^{-1} (P + dt*rhs) (I - dt*A_k)^{-1}
-            let m1 = &eye - a_k.transpose() * dt;
-            let m2 = &eye - &a_k * dt;
-
-            let m1_inv = match m1.try_inverse() {
-                Some(inv) => inv,
-                None => break,
-            };
-            let m2_inv = match m2.try_inverse() {
-                Some(inv) => inv,
-                None => break,
-            };
-
-            let p_new = &m1_inv * (&p + rhs.scale(dt)) * &m2_inv;
-            let diff = (&p_new - &p).norm();
-
-            if diff.is_nan() || diff.is_infinite() {
-                break;
-            }
-
-            p = p_new;
-
-            if diff < 1e-10 {
-                return Ok(p);
-            }
-        }
-
-        // Check if solution is reasonable
-        if p.iter().any(|x| x.is_nan() || x.is_infinite()) {
-            return Err("LQR solver did not converge".into());
-        }
-
-        Ok(p)
+        Ok(LqrResult { k, p, a_cl, r_inv })
     }
 
     /// Compute the optimal cost-to-go from state x: V(x) = x^T P x
     pub fn optimal_cost(p: &DMatrix<f64>, x: &nalgebra::DVector<f64>) -> f64 {
-        let px = p * x;
-        x.dot(&px)
+        if p.nrows() != x.len() || p.ncols() != x.len() {
+            return f64::NAN;
+        }
+        x.dot(&(p * x))
     }
 
     /// Compute closed-loop eigenvalues.
     pub fn closed_loop_eigenvalues(a_cl: &DMatrix<f64>) -> Vec<num_complex::Complex64> {
-        a_cl.complex_eigenvalues().iter().cloned().collect()
+        crate::state_space::eigenvalues(a_cl)
     }
 }
 
@@ -145,11 +78,54 @@ pub struct LqrResult {
     pub r_inv: DMatrix<f64>,
 }
 
+/// Stabilising solution of Aᵀ P + P A − P G P + Q = 0 by the matrix sign
+/// function of the Hamiltonian. The answer is returned only if it satisfies the
+/// equation and A − G P is stable.
+pub(crate) fn care(a: &DMatrix<f64>, g: &DMatrix<f64>, q: &DMatrix<f64>) -> Option<DMatrix<f64>> {
+    let n = a.nrows();
+    let finite = |x: &DMatrix<f64>| x.iter().all(|v| v.is_finite());
+    if n == 0 || n > 200 || !finite(a) || !finite(g) || !finite(q) {
+        return None;
+    }
+    let mut z = DMatrix::zeros(2 * n, 2 * n);
+    z.view_mut((0, 0), (n, n)).copy_from(a);
+    z.view_mut((0, n), (n, n)).copy_from(&(-g));
+    z.view_mut((n, 0), (n, n)).copy_from(&(-q));
+    z.view_mut((n, n), (n, n)).copy_from(&(-a.transpose()));
+    for _ in 0..100 {
+        let lu = z.clone().lu();
+        let log_det: f64 = lu.u().diagonal().iter().map(|d| d.abs().ln()).sum();
+        let inv = lu.try_inverse()?;
+        // Determinant scaling speeds up the first steps.
+        let c = (-log_det / (2 * n) as f64).exp();
+        let next = (&z * c + inv / c) * 0.5;
+        let change = (&next - &z).norm();
+        z = next;
+        if !finite(&z) {
+            return None;
+        }
+        if change <= 1e-13 * z.norm() {
+            break;
+        }
+    }
+    let w = z + DMatrix::identity(2 * n, 2 * n);
+    let qr = w.columns(n, n).into_owned().qr();
+    let rhs = -(qr.q().transpose() * w.columns(0, n));
+    let p = qr.r().solve_upper_triangular(&rhs)?;
+    let p = (&p + p.transpose()) * 0.5;
+    let residual = a.transpose() * &p + &p * a - &p * g * &p + q;
+    let scale = q.norm() + 2.0 * a.norm() * p.norm() + g.norm() * p.norm() * p.norm();
+    let stable = crate::state_space::eigenvalues(&(a - g * &p))
+        .iter()
+        .all(|e| e.re < 0.0);
+    (finite(&p) && residual.norm() <= 1e-7 * scale && stable).then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::dmatrix;
     use approx::assert_relative_eq;
+    use nalgebra::dmatrix;
 
     fn double_integrator() -> StateSpace {
         StateSpace::new(
@@ -157,7 +133,8 @@ mod tests {
             dmatrix![0.0; 1.0],
             dmatrix![1.0, 0.0],
             dmatrix![0.0],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     #[test]
@@ -175,7 +152,11 @@ mod tests {
         let eigs = result.a_cl.complex_eigenvalues();
         for e in &eigs {
             assert!(e.re.is_finite(), "Eigenvalue should be finite: {}", e);
-            assert!(e.re < 0.0, "Eigenvalue {} should have negative real part", e);
+            assert!(
+                e.re < 0.0,
+                "Eigenvalue {} should have negative real part",
+                e
+            );
         }
     }
 
@@ -232,9 +213,8 @@ mod tests {
 
     #[test]
     fn test_lqr_1d_system() {
-        let sys = StateSpace::new(
-            dmatrix![-1.0], dmatrix![1.0], dmatrix![1.0], dmatrix![0.0],
-        ).unwrap();
+        let sys =
+            StateSpace::new(dmatrix![-1.0], dmatrix![1.0], dmatrix![1.0], dmatrix![0.0]).unwrap();
         let result = Lqr::solve(&sys, &dmatrix![1.0], &dmatrix![1.0]).unwrap();
         assert_eq!(result.k.nrows(), 1);
         assert_eq!(result.k.ncols(), 1);
@@ -247,7 +227,8 @@ mod tests {
             dmatrix![1.0; 1.0],
             dmatrix![1.0, 0.0],
             dmatrix![0.0],
-        ).unwrap();
+        )
+        .unwrap();
         let result = Lqr::solve(&sys, &DMatrix::identity(2, 2), &dmatrix![1.0]).unwrap();
         let eigs = result.a_cl.complex_eigenvalues();
         for e in &eigs {

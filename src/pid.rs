@@ -92,49 +92,36 @@ impl PidController {
         self
     }
 
-    /// Compute the PID output for the given error and time step.
+    /// One controller step. A time step that is not positive, or a reading that
+    /// is not finite, gives NaN and leaves the controller unchanged.
     pub fn update(&mut self, setpoint: f64, measurement: f64, dt: f64) -> f64 {
+        if !(dt > 0.0 && dt.is_finite() && setpoint.is_finite() && measurement.is_finite()) {
+            return f64::NAN;
+        }
         let error = setpoint - measurement;
-
-        // Proportional term with setpoint weighting
-        let p_error = self.setpoint_weight_p * setpoint - measurement;
-        let p_term = self.kp * p_error;
-
-        // Integral term with anti-windup
+        let p_term = self.kp * (self.setpoint_weight_p * setpoint - measurement);
         self.integral += error * dt;
         let i_term = self.ki * self.integral;
-
-        // Derivative term: Kd * d(error)/dt
-        // Uses backward difference with first-order low-pass filter
-        let raw_derivative = if self.initialized && dt > 0.0 {
-            self.kd * (error - self.prev_error) / dt
-        } else {
-            0.0
-        };
-
+        let d_input = self.setpoint_weight_d * setpoint - measurement;
         let d_term = if self.initialized {
+            let raw = self.kd * (d_input - self.prev_error) / dt;
+            // With no filter asked for, one time step of smoothing is still used.
             let tau = if self.derivative_filter_tau > 0.0 {
                 self.derivative_filter_tau
             } else {
-                // Default filter: smooth over one sample to prevent instability
                 dt
             };
             let alpha = dt / (tau + dt);
-            self.prev_derivative = self.prev_derivative * (1.0 - alpha) + raw_derivative * alpha;
+            self.prev_derivative = self.prev_derivative * (1.0 - alpha) + raw * alpha;
             self.prev_derivative
         } else {
             0.0
         };
-
-        self.prev_error = error;
+        self.prev_error = d_input;
         self.initialized = true;
-
         let mut output = p_term + i_term + d_term;
-
-        // Output limiting with anti-windup
         if let Some((min, max)) = self.output_limits {
             if output < min {
-                // Anti-windup: back-calculate integral
                 self.integral -= self.anti_windup_gain * (output - min) * dt;
                 output = min;
             } else if output > max {
@@ -142,7 +129,6 @@ impl PidController {
                 output = max;
             }
         }
-
         output
     }
 
@@ -159,7 +145,8 @@ impl PidController {
         self.integral
     }
 
-    /// Simulate the PID controller with a plant transfer function.
+    /// Closed-loop simulation. The result is empty for a time step that is not
+    /// positive or for more than 1,000,000 steps.
     pub fn simulate_with_plant(
         &mut self,
         plant: &TransferFunction,
@@ -167,40 +154,31 @@ impl PidController {
         t_end: f64,
         dt: f64,
     ) -> PidSimulationResult {
+        let mut result = PidSimulationResult {
+            times: vec![],
+            outputs: vec![],
+            controls: vec![],
+            errors: vec![],
+        };
+        let Some(n_steps) = crate::transfer_function::step_count(t_end, dt) else {
+            return result;
+        };
         let ss = plant.to_state_space();
-        let n_steps = (t_end / dt) as usize;
         let mut x = nalgebra::DVector::zeros(ss.num_states());
-
-        let mut times = Vec::with_capacity(n_steps + 1);
-        let mut outputs = Vec::with_capacity(n_steps + 1);
-        let mut controls = Vec::with_capacity(n_steps + 1);
-        let mut errors = Vec::with_capacity(n_steps + 1);
-
+        let mut control = 0.0;
         for i in 0..=n_steps {
-            let t = i as f64 * dt;
-            let u_vec = ss.output(&x, &nalgebra::dvector![0.0]);
-            let y = u_vec[0];
-
-            let control = self.update(setpoint, y, dt);
-            let error = setpoint - y;
-
-            times.push(t);
-            outputs.push(y);
-            controls.push(control);
-            errors.push(error);
-
+            // A direct term sees the input still being applied.
+            let y = ss.output(&x, &nalgebra::dvector![control])[0];
+            control = self.update(setpoint, y, dt);
+            result.times.push(i as f64 * dt);
+            result.outputs.push(y);
+            result.controls.push(control);
+            result.errors.push(setpoint - y);
             if i < n_steps {
-                let u = nalgebra::dvector![control];
-                x = ss.rk4_step(&x, &u, dt);
+                x = ss.rk4_step(&x, &nalgebra::dvector![control], dt);
             }
         }
-
-        PidSimulationResult {
-            times,
-            outputs,
-            controls,
-            errors,
-        }
+        result
     }
 
     /// Compute PID gains using Ziegler-Nichols tuning rules.
@@ -211,13 +189,13 @@ impl PidController {
         Self::new(kp, ki, kd)
     }
 
-    /// Compute PID gains using Cohen-Coon tuning rules.
+    /// Cohen-Coon PID rule for the model K e^(−td s) / (tau s + 1).
     pub fn cohen_coon(k: f64, tau: f64, td: f64) -> Self {
         let r = td / tau;
         let kp = (1.0 / k) * (1.0 / r) * (4.0 / 3.0 + r / 4.0);
-        let ki = kp / (tau * (32.0 + 6.0 * r) / (13.0 + 8.0 * r));
-        let kd = kp * tau * (4.0 / 11.0);
-        Self::new(kp, ki, kd)
+        let ti = td * (32.0 + 6.0 * r) / (13.0 + 8.0 * r);
+        let t_d = td * 4.0 / (11.0 + 2.0 * r);
+        Self::new(kp, kp / ti, kp * t_d)
     }
 
     /// Convert PID to transfer function form.
@@ -283,41 +261,34 @@ impl PidSimulationResult {
             .sum()
     }
 
-    /// Compute maximum overshoot percentage.
+    /// Percent beyond the setpoint; NaN with no samples.
     pub fn overshoot(&self, setpoint: f64) -> f64 {
+        if self.outputs.is_empty() || self.outputs.iter().any(|y| !y.is_finite()) {
+            return f64::NAN;
+        }
         if setpoint == 0.0 {
             return 0.0;
         }
-        let max_output = self
-            .outputs
+        self.outputs
             .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        if max_output > setpoint {
-            ((max_output - setpoint) / setpoint) * 100.0
-        } else {
-            0.0
-        }
+            .map(|y| (y - setpoint) / setpoint * 100.0)
+            .fold(0.0, f64::max)
     }
 
-    /// Compute settling time (time to stay within 2% of setpoint).
+    /// Time after which the output stays within the band. Infinity if the last
+    /// sample is still outside it, NaN with no samples.
     pub fn settling_time(&self, setpoint: f64, tolerance: f64) -> f64 {
-        let band = setpoint * tolerance;
-        let mut settled_idx = self.times.len() - 1;
-        for i in (0..self.times.len()).rev() {
-            if (self.outputs[i] - setpoint).abs() > band {
-                settled_idx = i;
-                break;
-            }
+        if self.outputs.is_empty() || self.times.len() != self.outputs.len() {
+            return f64::NAN;
         }
-        if settled_idx < self.times.len() - 1 {
-            self.times[settled_idx + 1]
-        } else {
-            if (self.outputs[0] - setpoint).abs() <= band {
-                0.0
-            } else {
-                self.times[self.times.len() - 1]
-            }
+        let band = (setpoint * tolerance).abs();
+        let outside = self
+            .outputs
+            .iter()
+            .rposition(|y| !((y - setpoint).abs() <= band));
+        match outside {
+            None => self.times[0],
+            Some(i) => self.times.get(i + 1).copied().unwrap_or(f64::INFINITY),
         }
     }
 }

@@ -25,30 +25,21 @@ impl Lqg {
         w: &DMatrix<f64>,
     ) -> Result<LqgResult, String> {
         let n = sys.num_states();
-        let _m = sys.num_inputs();
         let p = sys.num_outputs();
-
+        if !sys.is_consistent() {
+            return Err("system matrices do not fit together".into());
+        }
         if v.nrows() != n || v.ncols() != n {
             return Err("V must be n × n".into());
         }
         if w.nrows() != p || w.ncols() != p {
             return Err("W must be p × p".into());
         }
-
-        // Step 1: Design LQR controller
         let lqr_result = Lqr::solve(sys, q_lqr, r_lqr)?;
-
-        // Step 2: Design Kalman filter (dual of LQR)
         let kalman_result = Self::design_kalman_filter(sys, v, w)?;
-
-        // Combined controller: u = -K x_hat
-        // Observer: ẋ_hat = A x_hat + B u + L(y - C x_hat - D u)
         let l = &kalman_result.l;
         let k = &lqr_result.k;
-
-        // Observer state matrix
         let a_obs = &sys.a - l * &sys.c - (&sys.b - l * &sys.d) * k;
-
         Ok(LqgResult {
             k: k.clone(),
             l: l.clone(),
@@ -92,7 +83,8 @@ impl Lqg {
         Ok(KalmanResult { l, s, w_inv })
     }
 
-    /// Simulate the LQG-controlled system.
+    /// Euler simulation. Stops before the first step if the sizes do not fit or
+    /// `steps` is above 1,000,000.
     pub fn simulate(
         sys: &StateSpace,
         lqg: &LqgResult,
@@ -101,51 +93,32 @@ impl Lqg {
         dt: f64,
         steps: usize,
     ) -> LqgSimulation {
-        let _n = sys.num_states();
+        let n = sys.num_states();
         let m = sys.num_inputs();
-        let _p = sys.num_outputs();
-
+        let fits = sys.is_consistent()
+            && x0.len() == n
+            && x_hat0.len() == n
+            && lqg.k.shape() == (m, n)
+            && lqg.l.shape() == (n, sys.num_outputs())
+            && steps <= 1_000_000;
         let mut x = x0.clone();
         let mut x_hat = x_hat0.clone();
-        let mut states = Vec::with_capacity(steps + 1);
-        let mut estimates = Vec::with_capacity(steps + 1);
-        let mut outputs = Vec::with_capacity(steps + 1);
-        let mut controls = Vec::with_capacity(steps + 1);
-
-        states.push(x.clone());
-        estimates.push(x_hat.clone());
-        outputs.push(sys.output(&x, &nalgebra::DVector::zeros(m)));
-        controls.push(nalgebra::DVector::zeros(m));
-
-        let l = &lqg.l;
-        let k = &lqg.k;
-
-        for _ in 0..steps {
-            // Output
-            let u_prev = &controls.last().unwrap();
-            let y = sys.output(&x, u_prev);
-
-            // Innovation
-            let y_hat = sys.output(&x_hat, u_prev);
-            let innovation = &y - &y_hat;
-
-            // Control: u = -K x_hat
-            let u = -k * &x_hat;
-
-            // State update (Euler)
-            let dx = sys.state_derivative(&x, &u);
-            x = &x + dx.scale(dt);
-
-            // Observer update
-            let dx_hat = &sys.a * &x_hat + &sys.b * &u + l * innovation;
-            x_hat = &x_hat + dx_hat.scale(dt);
-
+        let mut u = nalgebra::DVector::zeros(m);
+        let mut states = vec![x.clone()];
+        let mut estimates = vec![x_hat.clone()];
+        let mut outputs = vec![sys.output(&x, &u)];
+        let mut controls = vec![u.clone()];
+        for _ in 0..if fits { steps } else { 0 } {
+            let y = sys.output(&x, &u);
+            let innovation = &y - sys.output(&x_hat, &u);
+            u = -&lqg.k * &x_hat;
+            x += sys.state_derivative(&x, &u) * dt;
+            x_hat += (sys.state_derivative(&x_hat, &u) + &lqg.l * innovation) * dt;
             states.push(x.clone());
             estimates.push(x_hat.clone());
             outputs.push(y);
-            controls.push(u);
+            controls.push(u.clone());
         }
-
         LqgSimulation {
             states,
             estimates,

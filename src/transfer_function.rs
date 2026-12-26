@@ -19,13 +19,16 @@ pub struct TransferFunction {
 }
 
 impl TransferFunction {
-    /// Create a new transfer function.
+    /// Coefficients are in ascending powers of s.
     pub fn new(numerator: Vec<f64>, denominator: Vec<f64>) -> Result<Self, String> {
         if denominator.is_empty() {
             return Err("Denominator cannot be empty".into());
         }
         if denominator.iter().all(|&c| c == 0.0) {
             return Err("Denominator cannot be all zeros".into());
+        }
+        if numerator.iter().chain(&denominator).any(|c| !c.is_finite()) {
+            return Err("Coefficients must be finite".into());
         }
         Ok(Self {
             numerator,
@@ -82,25 +85,34 @@ impl TransferFunction {
         }
     }
 
-    /// Create a pure delay: H(s) = e^(-sT) approximated by Padé.
+    /// Padé (n, n) approximation of e^(−ts); the order is capped at 10.
     pub fn delay(t: f64, order: usize) -> Self {
         if t <= 0.0 || order == 0 {
             return Self::gain(1.0);
         }
-        // First-order Padé: (1 - sT/2) / (1 + sT/2)
-        let ht = t / 2.0;
+        let n = order.min(10);
+        let mut den = vec![1.0];
+        for k in 1..=n {
+            den.push(den[k - 1] * t * (n - k + 1) as f64 / (k * (2 * n - k + 1)) as f64);
+        }
+        let num = den
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| if k % 2 == 0 { c } else { -c })
+            .collect();
         Self {
-            numerator: vec![1.0, -ht],
-            denominator: vec![1.0, ht],
+            numerator: num,
+            denominator: den,
         }
     }
 
-    /// Evaluate the transfer function at a complex frequency s.
+    /// H(s). Infinite at a pole; NaN where both polynomials vanish.
     pub fn evaluate(&self, s: Complex64) -> Complex64 {
         let num = Self::eval_poly(&self.numerator, s);
         let den = Self::eval_poly(&self.denominator, s);
-        if den.norm() < 1e-15 {
-            Complex64::new(f64::INFINITY, 0.0)
+        if den == Complex64::new(0.0, 0.0) {
+            let v = if num == den { f64::NAN } else { f64::INFINITY };
+            Complex64::new(v, 0.0)
         } else {
             num / den
         }
@@ -130,27 +142,24 @@ impl TransferFunction {
             .collect()
     }
 
-    /// Compute the Bode plot data.
-    /// Returns (frequencies, magnitudes_db, phases_deg).
+    /// Log-spaced response. At most 1,000,000 points; a range that is not
+    /// positive and finite gives no points.
     pub fn bode(&self, freq_range: (f64, f64), num_points: usize) -> BodeData {
         let (f_min, f_max) = freq_range;
-        let frequencies: Vec<f64> = (0..num_points)
+        let valid = f_min > 0.0 && f_max >= f_min && f_max.is_finite() && num_points <= 1_000_000;
+        let frequencies: Vec<f64> = (0..if valid { num_points } else { 0 })
             .map(|i| {
-                let t = i as f64 / (num_points - 1) as f64;
+                let t = i as f64 / num_points.saturating_sub(1).max(1) as f64;
                 f_min * (f_max / f_min).powf(t)
             })
             .collect();
-
-        let mut magnitudes_db = Vec::with_capacity(num_points);
-        let mut phases_deg = Vec::with_capacity(num_points);
-
+        let mut magnitudes_db = Vec::with_capacity(frequencies.len());
+        let mut phases_deg = Vec::with_capacity(frequencies.len());
         for &omega in &frequencies {
-            let s = Complex64::new(0.0, omega);
-            let h = self.evaluate(s);
+            let h = self.evaluate(Complex64::new(0.0, omega));
             magnitudes_db.push(20.0 * h.norm().log10());
             phases_deg.push(h.arg().to_degrees());
         }
-
         BodeData {
             frequencies,
             magnitudes_db,
@@ -169,40 +178,34 @@ impl TransferFunction {
     }
 
     /// Find roots of a polynomial using companion matrix eigenvalues.
-    fn find_roots(coeffs: &[f64]) -> Vec<Complex64> {
-        // Remove trailing zeros
-        let trimmed: Vec<f64> = coeffs
-            .iter()
-            .rev()
-            .skip_while(|&&c| c == 0.0)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+    fn trimmed(coeffs: &[f64]) -> &[f64] {
+        let len = coeffs.iter().rposition(|&c| c != 0.0).map_or(0, |i| i + 1);
+        &coeffs[..len]
+    }
 
+    /// Roots of a polynomial in ascending powers; NaN if they are not known.
+    fn find_roots(coeffs: &[f64]) -> Vec<Complex64> {
+        let trimmed = Self::trimmed(coeffs);
         if trimmed.len() <= 1 {
             return vec![];
         }
-
         let n = trimmed.len() - 1;
-        let leading = trimmed[n];
-
-        // Build companion matrix
+        if n > 200 {
+            return vec![Complex64::new(f64::NAN, f64::NAN)];
+        }
         let mut companion = DMatrix::zeros(n, n);
         for i in 1..n {
             companion[(i, i - 1)] = 1.0;
         }
         for i in 0..n {
-            companion[(0, i)] = -trimmed[i] / leading;
+            companion[(0, i)] = -trimmed[n - 1 - i] / trimmed[n];
         }
-
-        companion.complex_eigenvalues().iter().cloned().collect()
+        crate::state_space::eigenvalues(&companion)
     }
 
     /// Check if the transfer function is stable (all poles in left half-plane).
     pub fn is_stable(&self) -> bool {
-        self.poles().iter().all(|p| p.re < 0.0)
+        !Self::trimmed(&self.denominator).is_empty() && self.poles().iter().all(|p| p.re < 0.0)
     }
 
     /// Check if the transfer function is minimum phase (all zeros in LHP).
@@ -212,17 +215,7 @@ impl TransferFunction {
 
     /// Get the system order (degree of denominator).
     pub fn order(&self) -> usize {
-        let trimmed: Vec<f64> = self
-            .denominator
-            .iter()
-            .rev()
-            .skip_while(|&&c| c == 0.0)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        trimmed.len().saturating_sub(1)
+        Self::trimmed(&self.denominator).len().saturating_sub(1)
     }
 
     /// Get the DC gain (H(0)).
@@ -244,30 +237,21 @@ impl TransferFunction {
     pub fn parallel(&self, other: &TransferFunction) -> TransferFunction {
         let num1 = Self::convolve(&self.numerator, &other.denominator);
         let num2 = Self::convolve(&other.numerator, &self.denominator);
-        let den = Self::convolve(&self.denominator, &other.denominator);
-        let num: Vec<f64> = num1.iter().zip(num2.iter()).map(|(a, b)| a + b).collect();
         TransferFunction {
-            numerator: num,
-            denominator: den,
+            numerator: Self::add(&num1, &num2),
+            denominator: Self::convolve(&self.denominator, &other.denominator),
         }
     }
 
-    /// Feedback connection: H_cl(s) = H(s) / (1 + H(s))
+    /// H / (1 + H).
     pub fn unity_feedback(&self) -> TransferFunction {
-        // Closed-loop: num / (den + num)
-        let den_closed: Vec<f64> = self
-            .denominator
-            .iter()
-            .zip(self.numerator.iter())
-            .map(|(d, n)| d + n)
-            .collect();
         TransferFunction {
             numerator: self.numerator.clone(),
-            denominator: Self::pad_to_length(den_closed, self.denominator.len()),
+            denominator: Self::add(&self.denominator, &self.numerator),
         }
     }
 
-    /// Feedback with controller: H_cl = G*C / (1 + G*C)
+    /// Unity feedback around the controller and plant in series: GC / (1 + GC).
     pub fn feedback_with(&self, controller: &TransferFunction) -> TransferFunction {
         let open_loop = self.series(controller);
         open_loop.unity_feedback()
@@ -275,6 +259,9 @@ impl TransferFunction {
 
     /// Convolve two polynomials.
     fn convolve(a: &[f64], b: &[f64]) -> Vec<f64> {
+        if a.is_empty() || b.is_empty() {
+            return vec![];
+        }
         let mut result = vec![0.0; a.len() + b.len() - 1];
         for i in 0..a.len() {
             for j in 0..b.len() {
@@ -285,82 +272,71 @@ impl TransferFunction {
     }
 
     /// Pad vector to given length with zeros.
-    fn pad_to_length(v: Vec<f64>, len: usize) -> Vec<f64> {
-        let mut result = v;
-        while result.len() < len {
-            result.push(0.0);
-        }
-        result
+    fn add(a: &[f64], b: &[f64]) -> Vec<f64> {
+        (0..a.len().max(b.len()))
+            .map(|i| a.get(i).unwrap_or(&0.0) + b.get(i).unwrap_or(&0.0))
+            .collect()
     }
 
-    /// Convert to state-space using controllable canonical form.
+    /// Controllable canonical form. An improper transfer function (or one of
+    /// order above 200) has no such form; its D is then NaN.
     pub fn to_state_space(&self) -> crate::state_space::StateSpace {
-        let n = self.order();
-        if n == 0 {
-            let k = self.dc_gain();
-            return crate::state_space::StateSpace::new(
-                DMatrix::zeros(1, 1),
-                DMatrix::zeros(1, 1),
-                DMatrix::from_element(1, 1, k),
-                DMatrix::zeros(1, 1),
-            )
-            .unwrap();
+        let den = Self::trimmed(&self.denominator);
+        let num = Self::trimmed(&self.numerator);
+        let n = den.len().saturating_sub(1);
+        let proper = !den.is_empty() && n <= 200 && num.len() <= den.len();
+        let size = if proper { n.max(1) } else { 1 };
+        let mut a = DMatrix::zeros(size, size);
+        let mut b = DMatrix::zeros(size, 1);
+        let mut c = DMatrix::zeros(1, size);
+        let mut d = DMatrix::from_element(1, 1, f64::NAN);
+        if proper {
+            let leading = den[n];
+            let get = |i: usize| num.get(i).copied().unwrap_or(0.0) / leading;
+            d[(0, 0)] = get(n);
+            if n > 0 {
+                b[(0, 0)] = 1.0;
+                for i in 1..n {
+                    a[(i, i - 1)] = 1.0;
+                }
+                for i in 0..n {
+                    a[(0, i)] = -den[n - 1 - i] / leading;
+                    c[(0, i)] = get(n - 1 - i) - den[n - 1 - i] / leading * get(n);
+                }
+            }
         }
-
-        let leading = self.denominator[n];
-        let mut a = DMatrix::zeros(n, n);
-        let mut b = DMatrix::zeros(n, 1);
-
-        for i in 0..(n - 1) {
-            a[(i + 1, i)] = 1.0;
-        }
-        for i in 0..n {
-            a[(0, i)] = -self.denominator[i] / leading;
-        }
-        b[(0, 0)] = 1.0 / leading;
-
-        // C and D from numerator
-        let num_padded = Self::pad_to_length(self.numerator.clone(), n + 1);
-        let mut c = DMatrix::zeros(1, n);
-        for i in 0..n {
-            c[(0, i)] = num_padded.get(i).copied().unwrap_or(0.0)
-                - self.denominator.get(i).copied().unwrap_or(0.0)
-                    * num_padded.get(n).copied().unwrap_or(0.0)
-                    / leading;
-        }
-        let d_val = num_padded.get(n).copied().unwrap_or(0.0) / leading;
-        let d = DMatrix::from_element(1, 1, d_val);
-
-        crate::state_space::StateSpace::new(a, b, c, d).unwrap()
+        crate::state_space::StateSpace { a, b, c, d }
     }
 
-    /// Compute the step response using inverse Laplace approximation.
-    /// Returns time-domain response samples.
+    /// Unit step response. No points for a time step that is not positive and
+    /// finite, or for more than 1,000,000 steps.
     pub fn step_response(&self, t_end: f64, dt: f64) -> Vec<(f64, f64)> {
+        let Some(n_steps) = step_count(t_end, dt) else {
+            return vec![];
+        };
         let ss = self.to_state_space();
-        let n_steps = (t_end / dt) as usize;
-        let x0 = nalgebra::DVector::zeros(ss.num_states());
         let u = nalgebra::dvector![1.0];
-        let inputs: Vec<_> = (0..n_steps).map(|_| u.clone()).collect();
-        let states = ss.simulate_rk4(&x0, &inputs, dt);
-
-        let mut result = Vec::with_capacity(n_steps + 1);
-        for (i, state) in states.iter().enumerate() {
-            let y = ss.output(state, &u);
-            result.push((i as f64 * dt, y[0]));
+        let mut x = nalgebra::DVector::zeros(ss.num_states());
+        let mut result = Vec::new();
+        for i in 0..=n_steps {
+            result.push((i as f64 * dt, ss.output(&x, &u)[0]));
+            x = ss.rk4_step(&x, &u, dt);
         }
         result
     }
 
-    /// Compute the impulse response approximation.
+    /// C e^(At) B, the impulse response without the D δ(t) term.
     pub fn impulse_response(&self, t_end: f64, dt: f64) -> Vec<(f64, f64)> {
-        // Impulse ≈ step response derivative
-        let step = self.step_response(t_end, dt);
-        let mut result = Vec::with_capacity(step.len());
-        result.push((0.0, 0.0));
-        for i in 1..step.len() {
-            let derivative = (step[i].1 - step[i - 1].1) / dt;
-            result.push((step[i].0, derivative));
+        let Some(n_steps) = step_count(t_end, dt) else {
+            return vec![];
+        };
+        let ss = self.to_state_space();
+        let u = nalgebra::dvector![0.0];
+        let mut x = ss.b.column(0).into_owned();
+        let mut result = Vec::new();
+        for i in 0..=n_steps {
+            result.push((i as f64 * dt, ss.output(&x, &u)[0]));
+            x = ss.rk4_step(&x, &u, dt);
         }
         result
     }
@@ -404,6 +380,12 @@ pub struct BodeData {
     pub frequencies: Vec<f64>,
     pub magnitudes_db: Vec<f64>,
     pub phases_deg: Vec<f64>,
+}
+
+/// Number of steps of size `dt` up to `t_end`, if it is a usable number.
+pub(crate) fn step_count(t_end: f64, dt: f64) -> Option<usize> {
+    let steps = t_end / dt;
+    (dt > 0.0 && (0.0..=1_000_000.0).contains(&steps)).then_some((steps + 1e-9) as usize)
 }
 
 #[cfg(test)]

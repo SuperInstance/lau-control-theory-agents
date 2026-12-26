@@ -6,6 +6,9 @@
 //! This crate provides tools for designing agent controllers that are stable,
 //! robust, and optimal using well-established control-theoretic principles.
 
+// `!(a <= b)` is deliberate here: a NaN must fail the check.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 pub mod controllability;
 pub mod h_infinity;
 pub mod lqg;

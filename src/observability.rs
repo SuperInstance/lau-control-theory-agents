@@ -12,91 +12,81 @@ impl Observability {
     pub fn observability_matrix(sys: &StateSpace) -> DMatrix<f64> {
         let n = sys.num_states();
         let p = sys.num_outputs();
-        let mut mat = DMatrix::zeros(n * n, n);
-
+        if !sys.is_consistent() {
+            return DMatrix::from_element(n * p, n, f64::NAN);
+        }
+        let mut mat = DMatrix::zeros(n * p, n);
         let mut cak = sys.c.clone();
         for i in 0..n {
             mat.view_mut((i * p, 0), (p, n)).copy_from(&cak);
             cak = &cak * &sys.a;
         }
-
         mat
     }
 
     /// Check if the system is observable (observability matrix has full column rank).
     pub fn is_observable(sys: &StateSpace) -> bool {
         let om = Self::observability_matrix(sys);
-        Controllability::rank(&om) == sys.num_states()
+        sys.is_consistent() && Controllability::rank(&om) == sys.num_states()
     }
 
-    /// Compute the observability Gramian (for stable systems):
-    /// Wo = ∫₀^∞ e^(A^T t) C^T C e^(At) dt
-    /// Solved via Lyapunov equation: A^T·Wo + Wo·A + C^T·C = 0
+    /// The infinite-horizon gramian. It exists only for a stable A; otherwise all NaN.
     pub fn observability_gramian(sys: &StateSpace) -> DMatrix<f64> {
         let n = sys.num_states();
-        let q = &sys.c.transpose() * &sys.c;
+        if !sys.is_consistent() {
+            return DMatrix::from_element(n, n, f64::NAN);
+        }
+        let q = sys.c.transpose() * &sys.c;
         crate::controllability::solve_lyapunov(&sys.a.transpose(), &q)
-            .unwrap_or_else(|| DMatrix::zeros(n, n))
+            .unwrap_or_else(|| DMatrix::from_element(n, n, f64::NAN))
     }
 
     /// Check observability using the dual system property.
     /// A system (A, B, C, D) is observable iff the dual (A^T, C^T, B^T, D^T) is controllable.
     pub fn is_observable_dual(sys: &StateSpace) -> bool {
-        let dual = StateSpace::new(
-            sys.a.clone().transpose(),
-            sys.c.clone().transpose(),
-            sys.b.clone().transpose(),
-            sys.d.clone().transpose(),
-        )
-        .unwrap();
+        if !sys.is_consistent() {
+            return false;
+        }
+        let dual = StateSpace {
+            a: sys.a.transpose(),
+            b: sys.c.transpose(),
+            c: sys.b.transpose(),
+            d: sys.d.transpose(),
+        };
         Controllability::is_controllable(&dual)
     }
 
-    /// Return the observability index.
+    /// Fewest blocks [C; CA; …] that reach rank n; 0 if the system is not observable.
     pub fn observability_index(sys: &StateSpace) -> usize {
         let n = sys.num_states();
-        let _p = sys.num_outputs();
-        let mut mat = DMatrix::zeros(0, n);
-        let mut cak = sys.c.clone();
-        for i in 0..n {
-            let new_rows = DMatrix::from_rows(cak.row_iter().collect::<Vec<_>>().as_slice());
-            mat = DMatrix::from_rows(
-                mat.row_iter()
-                    .chain(new_rows.row_iter())
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            );
-            if Controllability::rank(&mat) == n {
-                return i + 1;
-            }
-            cak = &cak * &sys.a;
-        }
-        n
+        let p = sys.num_outputs();
+        let mat = Self::observability_matrix(sys);
+        (1..=n)
+            .find(|&i| Controllability::rank(&mat.rows(0, i * p).into_owned()) == n)
+            .unwrap_or(0)
     }
 
-    /// Detect unobservable modes via Popov-Belevitch-Hautus (PBH) test.
-    /// Returns eigenvalues of A that are unobservable.
+    /// Eigenvalues of A that fail the Popov-Belevitch-Hautus test. If the
+    /// eigenvalues cannot be computed, the answer is a single NaN.
     pub fn unobservable_modes(sys: &StateSpace) -> Vec<num_complex::Complex64> {
+        let n = sys.num_states();
         let eigs = sys.eigenvalues();
-        let mut unobs = Vec::new();
-        for &lambda in &eigs {
-            // Check rank of [A - λI; C]
-            let n = sys.num_states();
-            let lambda_r = lambda.re;
-            let eye = DMatrix::identity(n, n);
-            let a_minus_lambda = &sys.a - &eye.scale(lambda_r);
-            let combined = DMatrix::from_rows(
-                a_minus_lambda
-                    .row_iter()
-                    .chain(sys.c.row_iter())
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            );
-            if Controllability::rank(&combined) < n {
-                unobs.push(lambda);
-            }
+        if !sys.is_consistent() || eigs.iter().any(|e| !e.re.is_finite()) {
+            return vec![num_complex::Complex64::new(f64::NAN, f64::NAN)];
         }
-        unobs
+        eigs.into_iter()
+            .filter(|&lambda| {
+                let combined = DMatrix::from_fn(n + sys.num_outputs(), n, |i, j| {
+                    if i < n {
+                        let shift = if i == j { lambda } else { 0.0.into() };
+                        num_complex::Complex64::from(sys.a[(i, j)]) - shift
+                    } else {
+                        sys.c[(i - n, j)].into()
+                    }
+                });
+                crate::stability::complex_rank(&combined, 1e-7) < n
+            })
+            .collect()
     }
 }
 
@@ -139,7 +129,8 @@ mod tests {
     fn test_observability_matrix_size() {
         let sys = observable_system();
         let om = Observability::observability_matrix(&sys);
-        assert_eq!(om.nrows(), 4);
+        // n * p rows: one output, two states.
+        assert_eq!(om.nrows(), 2);
         assert_eq!(om.ncols(), 2);
     }
 

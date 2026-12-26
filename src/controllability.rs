@@ -11,93 +11,67 @@ impl Controllability {
     pub fn controllability_matrix(sys: &StateSpace) -> DMatrix<f64> {
         let n = sys.num_states();
         let m = sys.num_inputs();
+        if !sys.is_consistent() {
+            return DMatrix::from_element(n, n * m, f64::NAN);
+        }
         let mut mat = DMatrix::zeros(n, n * m);
-
         let mut ab = sys.b.clone();
         for i in 0..n {
             mat.view_mut((0, i * m), (n, m)).copy_from(&ab);
             ab = &sys.a * &ab;
         }
-
         mat
     }
 
     /// Check if the system is controllable (controllability matrix has full row rank).
     pub fn is_controllable(sys: &StateSpace) -> bool {
         let cm = Self::controllability_matrix(sys);
-        Self::rank(&cm) == sys.num_states()
+        sys.is_consistent() && Self::rank(&cm) == sys.num_states()
     }
 
-    /// Compute the rank of a matrix using SVD.
+    /// Numerical rank; 0 for an empty or non-finite matrix.
     pub fn rank(m: &DMatrix<f64>) -> usize {
-        let svd = m.clone().svd(true, true);
-        let singular_values = svd.singular_values;
-        let threshold =
-            m.nrows().max(m.ncols()) as f64 * singular_values.max() * f64::EPSILON * 100.0;
-        singular_values.iter().filter(|&&s| s > threshold).count()
+        if m.is_empty() || m.iter().any(|x| !x.is_finite()) {
+            return 0;
+        }
+        let Some(svd) = m.clone().try_svd(false, false, f64::EPSILON, 10_000) else {
+            return 0;
+        };
+        let values = svd.singular_values;
+        let threshold = m.nrows().max(m.ncols()) as f64 * values.max() * f64::EPSILON * 100.0;
+        values.iter().filter(|&&s| s > threshold).count()
     }
 
-    /// Compute the controllability Gramian (for stable systems):
-    /// Wc = ∫₀^∞ e^(At) B B^T e^(A^T t) dt
-    /// Solved via Lyapunov equation: A·Wc + Wc·A^T + B·B^T = 0
+    /// The infinite-horizon gramian. It exists only for a stable A; otherwise all NaN.
     pub fn controllability_gramian(sys: &StateSpace) -> DMatrix<f64> {
         let n = sys.num_states();
-        let q = &sys.b * &sys.b.transpose();
-        solve_lyapunov(&sys.a, &q).unwrap_or_else(|| DMatrix::zeros(n, n))
+        if !sys.is_consistent() {
+            return DMatrix::from_element(n, n, f64::NAN);
+        }
+        let q = &sys.b * sys.b.transpose();
+        solve_lyapunov(&sys.a, &q).unwrap_or_else(|| DMatrix::from_element(n, n, f64::NAN))
     }
 
-    /// Return the controllability index (minimum number of columns of the
-    /// controllability matrix needed for full rank).
+    /// Fewest blocks [B, AB, …] that reach rank n; 0 if the system is not controllable.
     pub fn controllability_index(sys: &StateSpace) -> usize {
         let n = sys.num_states();
-        let _m = sys.num_inputs();
-        let mut mat = DMatrix::zeros(n, 0);
-        let mut ab = sys.b.clone();
-        for i in 0..n {
-            mat = DMatrix::from_columns(
-                mat.column_iter()
-                    .chain(ab.column_iter())
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-            );
-            if Self::rank(&mat) == n {
-                return i + 1;
-            }
-            ab = &sys.a * &ab;
-        }
-        n
+        let m = sys.num_inputs();
+        let mat = Self::controllability_matrix(sys);
+        (1..=n)
+            .find(|&i| Self::rank(&mat.columns(0, i * m).into_owned()) == n)
+            .unwrap_or(0)
     }
 }
 
-/// Solve the continuous-time Lyapunov equation: A·X + X·A^T + Q = 0
-/// Uses the Bartels-Stewart algorithm via eigendecomposition.
+/// Solve A X + X Aᵀ + Q = 0 for a stable A. `None` if A is not stable, the
+/// sizes do not match, or no accurate solution was found.
 pub fn solve_lyapunov(a: &DMatrix<f64>, q: &DMatrix<f64>) -> Option<DMatrix<f64>> {
     let n = a.nrows();
-    if a.ncols() != n || q.nrows() != n || q.ncols() != n {
+    if a.ncols() != n || q.shape() != (n, n) {
         return None;
     }
-
-    // Use iterative method: X_{k+1} = (I - dt*A)^{-1} * X_k * (I - dt*A^T)^{-1} + dt * Q
-    // Initialize with a reasonable guess
-    let dt = 0.001;
-    let mut x = q.scale(0.01);
-
-    let eye = DMatrix::identity(n, n);
-    let m1 = &eye - a.scale(dt);
-    let m1t = &eye - &a.transpose() * dt;
-
-    for _ in 0..5000 {
-        let m1_inv = m1.clone().try_inverse()?;
-        let m1t_inv = m1t.clone().try_inverse()?;
-        let x_new = &m1_inv * &x * &m1t_inv + q.scale(dt);
-        let diff = (&x_new - &x).norm();
-        x = x_new;
-        if diff < 1e-12 {
-            break;
-        }
-    }
-
-    Some(x)
+    // A Lyapunov equation is a Riccati equation without the quadratic term.
+    crate::lqr::care(&a.transpose(), &DMatrix::zeros(n, n), q)
 }
 
 #[cfg(test)]

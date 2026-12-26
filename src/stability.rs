@@ -9,9 +9,10 @@ pub struct Stability;
 
 impl Stability {
     /// Check if a matrix A has all eigenvalues with negative real parts (Hurwitz).
+    /// An eigenvalue that is on the imaginary axis up to rounding does not count
+    /// as left of it.
     pub fn is_hurwitz(a: &DMatrix<f64>) -> bool {
-        let eigs = crate::state_space::eigenvalues(a);
-        eigs.iter().all(|e| e.re < 0.0)
+        crate::state_space::clearly_stable(a, a.norm())
     }
 
     /// No eigenvalue in the right half plane, and each one on the imaginary axis
@@ -147,6 +148,10 @@ impl Stability {
         }
         let a = reach.transpose() * &sys.a * &reach;
         let c = &sys.c * &reach;
+        // Nothing reachable is seen: what is left of C is rounding noise.
+        if c.norm() <= 1e-10 * sys.c.norm() {
+            return true;
+        }
         let (p, n) = c.shape();
         let mut seen = DMatrix::zeros(n, n * p);
         let mut block = c.transpose();
@@ -156,7 +161,8 @@ impl Stability {
         }
         match range_basis(&seen) {
             Some(v) if v.ncols() == 0 => true,
-            Some(v) => Self::is_hurwitz(&(v.transpose() * &a * &v)),
+            // Judged at the size of the full A, which the noise comes from.
+            Some(v) => crate::state_space::clearly_stable(&(v.transpose() * &a * &v), sys.a.norm()),
             None => false,
         }
     }
@@ -188,18 +194,42 @@ pub struct SystemStability {
     pub eigenvalues: Vec<num_complex::Complex64>,
 }
 
-/// Orthonormal basis for the column space.
+/// Orthonormal columns spanning the range of `m`, by Gram-Schmidt with column
+/// pivoting. (nalgebra's SVD returns wrong factors for some rank-deficient
+/// matrices when the vectors are asked for.)
 fn range_basis(m: &DMatrix<f64>) -> Option<DMatrix<f64>> {
     if m.is_empty() || m.iter().any(|x| !x.is_finite()) {
         return None;
     }
-    let svd = m.clone().try_svd(true, false, f64::EPSILON, 10_000)?;
-    let u = svd.u?;
-    let threshold = 1e-10 * svd.singular_values.max();
-    let keep: Vec<usize> = (0..svd.singular_values.len())
-        .filter(|&i| svd.singular_values[i] > threshold)
-        .collect();
-    Some(u.select_columns(keep.iter()))
+    let mut rest = m.clone();
+    let threshold = 1e-10 * rest.column_iter().map(|c| c.norm()).fold(0.0, f64::max);
+    let mut basis: Vec<nalgebra::DVector<f64>> = Vec::new();
+    while basis.len() < m.nrows().min(m.ncols()) {
+        let (best, size) = rest
+            .column_iter()
+            .map(|c| c.norm())
+            .enumerate()
+            .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+        if !(size > threshold) {
+            break;
+        }
+        let mut q = rest.column(best).into_owned() / size;
+        // Once more against the earlier vectors, to stay orthogonal.
+        for p in &basis {
+            q.axpy(-p.dot(&q), p, 1.0);
+        }
+        q /= q.norm();
+        for mut column in rest.column_iter_mut() {
+            let along = q.dot(&column);
+            column.axpy(-along, &q, 1.0);
+        }
+        basis.push(q);
+    }
+    Some(if basis.is_empty() {
+        DMatrix::zeros(m.nrows(), 0)
+    } else {
+        DMatrix::from_columns(&basis)
+    })
 }
 
 /// Rank with singular values below `relative` times the larger of 1 and the

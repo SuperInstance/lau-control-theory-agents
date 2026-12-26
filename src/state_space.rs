@@ -218,12 +218,42 @@ pub fn matrix_exp(a: &DMatrix<f64>) -> DMatrix<f64> {
     exp
 }
 
+/// Whether every eigenvalue is left of the imaginary axis by more than rounding
+/// can explain. `scale` is the size of the numbers `a` was computed from. A matrix
+/// within rounding of one with an eigenvalue on the axis is not called stable.
+pub(crate) fn clearly_stable(a: &DMatrix<f64>, scale: f64) -> bool {
+    let eigs = eigenvalues(a);
+    if !eigs.iter().all(|e| e.re < 0.0) {
+        return false;
+    }
+    let tolerance = 100.0 * a.nrows() as f64 * f64::EPSILON * scale;
+    // Smallest singular value of A - jωI: how far A is from having the pole jω.
+    // A repeated pole on the axis comes out of the eigenvalue solver well off it,
+    // so ω = 0 is always tried.
+    let near = eigs
+        .iter()
+        .filter(|e| e.im > 0.0 && -e.re <= 1e-4 * scale)
+        .map(|e| e.im);
+    near.chain([0.0]).all(|omega| {
+        let shifted = DMatrix::from_fn(a.nrows(), a.ncols(), |i, j| {
+            let jw = if i == j { omega } else { 0.0 };
+            num_complex::Complex64::new(a[(i, j)], -jw)
+        });
+        nalgebra::SVD::try_new(shifted, false, false, f64::EPSILON, 10_000)
+            .is_some_and(|svd| svd.singular_values.min() > tolerance)
+    })
+}
+
 /// Eigenvalues of a square matrix, or a single NaN when there is no answer
 /// (not square, empty, not finite, or the iteration did not finish).
 pub(crate) fn eigenvalues(a: &DMatrix<f64>) -> Vec<num_complex::Complex64> {
     let unknown = vec![num_complex::Complex64::new(f64::NAN, f64::NAN)];
     if a.is_empty() || !a.is_square() || a.iter().any(|x| !x.is_finite()) {
         return unknown;
+    }
+    // The Schur iteration does not finish on a zero matrix larger than 2 × 2.
+    if a.iter().all(|&x| x == 0.0) {
+        return vec![num_complex::Complex64::new(0.0, 0.0); a.nrows()];
     }
     match nalgebra::Schur::try_new(a.clone(), f64::EPSILON, 10_000) {
         Some(s) => s.complex_eigenvalues().iter().cloned().collect(),

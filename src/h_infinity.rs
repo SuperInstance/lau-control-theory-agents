@@ -19,7 +19,7 @@ impl HInfinity {
         if !sys.is_consistent() || eigs.iter().any(|e| !e.re.is_finite()) {
             return f64::NAN;
         }
-        if eigs.iter().any(|e| e.re >= 0.0) {
+        if !crate::stability::Stability::is_hurwitz(&sys.a) {
             return f64::INFINITY;
         }
         let slow = eigs.iter().map(|e| e.norm()).fold(f64::INFINITY, f64::min);

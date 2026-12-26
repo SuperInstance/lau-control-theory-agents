@@ -115,9 +115,7 @@ pub(crate) fn care(a: &DMatrix<f64>, g: &DMatrix<f64>, q: &DMatrix<f64>) -> Opti
     let p = (&p + p.transpose()) * 0.5;
     let residual = a.transpose() * &p + &p * a - &p * g * &p + q;
     let scale = q.norm() + 2.0 * a.norm() * p.norm() + g.norm() * p.norm() * p.norm();
-    let stable = crate::state_space::eigenvalues(&(a - g * &p))
-        .iter()
-        .all(|e| e.re < 0.0);
+    let stable = crate::state_space::clearly_stable(&(a - g * &p), a.norm() + g.norm() * p.norm());
     (finite(&p) && residual.norm() <= 1e-7 * scale && stable).then_some(p)
 }
 

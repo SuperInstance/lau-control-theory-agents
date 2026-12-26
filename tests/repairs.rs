@@ -120,3 +120,80 @@ fn minimum_time_reaches_the_target() {
     close(end[0], 1.0, 1e-9);
     close(end[1], 0.0, 1e-9);
 }
+
+/// Q diag(..) Q^-1 for an upper-triangular-times-rotation Q, so that the zero
+/// eigenvalue is only zero up to rounding.
+fn skewed(d: &DMatrix<f64>, seed: u64) -> (DMatrix<f64>, DMatrix<f64>) {
+    let mut s = seed;
+    let mut next = move || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (s >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    };
+    let n = d.nrows();
+    let q = DMatrix::from_fn(n, n, |_, _| next()).qr().q();
+    let u = DMatrix::from_fn(n, n, |i, j| match i.cmp(&j) {
+        std::cmp::Ordering::Less => next(),
+        std::cmp::Ordering::Equal => 1.0,
+        std::cmp::Ordering::Greater => 0.0,
+    });
+    let t = q * u;
+    let a = &t * d * t.clone().try_inverse().unwrap();
+    (a, t)
+}
+
+#[test]
+fn a_mode_on_the_boundary_is_never_called_stable() {
+    let zero = dmatrix![0.0, 0.0, 0.0; 0.0, -1.0, 0.0; 0.0, 0.0, -2.0];
+    let spin = dmatrix![0.0, 2.0, 0.0; -2.0, 0.0, 0.0; 0.0, 0.0, -1.0];
+    let jordan = dmatrix![0.0, 1.0, 0.0; 0.0, 0.0, 0.0; 0.0, 0.0, -1.0];
+    for d in [zero, spin, jordan] {
+        for seed in 1..60 {
+            let (a, t) = skewed(&d, seed);
+            assert!(!Stability::is_hurwitz(&a), "seed {seed} {a}");
+            // Only the last, stable mode can be driven.
+            let b = &t * dmatrix![0.0; 0.0; 1.0];
+            let sys =
+                StateSpace::new(a, b, DMatrix::identity(3, 3), dmatrix![0.0; 0.0; 0.0]).unwrap();
+            let q = DMatrix::identity(3, 3);
+            assert!(Lqr::solve(&sys, &q, &dmatrix![1.0]).is_err(), "seed {seed}");
+            assert!(Controllability::controllability_gramian(&sys)[(0, 0)].is_nan());
+        }
+    }
+}
+
+#[test]
+fn bibo_looks_past_rounding_noise() {
+    let bibo = |a: DMatrix<f64>, b: DMatrix<f64>, c: DMatrix<f64>| {
+        let d = DMatrix::zeros(c.nrows(), b.ncols());
+        Stability::is_bibo_stable(&StateSpace::new(a, b, c, d).unwrap())
+    };
+    // G(s) = 0: the only reachable mode is never seen.
+    let zero = DMatrix::zeros(2, 2);
+    assert!(bibo(zero, dmatrix![1.0; 1.0], dmatrix![1.0, -1.0]));
+    // G(s) = 1/s.
+    let a = dmatrix![2.0, -2.0; 0.0, 0.0];
+    assert!(!bibo(a, dmatrix![1.0; 1.0], dmatrix![1.0, 0.0]));
+}
+
+#[test]
+fn rank_deficient_reachability_is_read_correctly() {
+    // b is an eigenvector with eigenvalue -2, so G(s) = 1 / (s + 2) although
+    // the matrix A itself has an unstable eigenvalue.
+    let sys = StateSpace::new(
+        dmatrix![1.0, 3.0, 3.0; 0.0, -2.0, 0.0; 0.0, 0.0, -2.0],
+        dmatrix![-1.0; 0.0; 1.0],
+        dmatrix![0.0, 1.0, 1.0],
+        dmatrix![0.0],
+    )
+    .unwrap();
+    assert!(Stability::is_bibo_stable(&sys));
+}
+
+#[test]
+fn integrators_with_no_coupling_have_eigenvalues() {
+    for n in 1..6 {
+        let a = DMatrix::zeros(n, n);
+        assert!(Stability::is_lyapunov_stable(&a), "{n}");
+        assert!(!Stability::is_hurwitz(&a), "{n}");
+    }
+}

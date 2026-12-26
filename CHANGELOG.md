@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- A pole on the imaginary axis is no longer taken as stable because rounding put it a hair to the left. `is_hurwitz` and what rests on it, the Gramians, `h_inf_norm` and LQR/LQG now treat a matrix within rounding of the boundary as not stable. Before, LQR could report success although a marginal mode could not be moved.
+- `is_bibo_stable` was wrong for some systems whose reachable part is smaller than the state.
+- A zero `A` of size 3 or more has eigenvalues again, so it is reported as Lyapunov stable.
+
 ## 0.2.0
 
 - LQR (and so LQG) solves the Riccati equation correctly and fails when there is no stabilising solution.
